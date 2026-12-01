@@ -26,6 +26,11 @@ pub fn send(hwnd: isize, files: Vec<PathBuf>) {
     });
 }
 
+/// Есть ли Telegram Desktop на компьютере.
+pub fn available() -> bool {
+    find().is_some()
+}
+
 /// Telegram Desktop: запущенный процесс или обычная установка в AppData.
 fn find() -> Option<(PathBuf, Option<u32>)> {
     unsafe {

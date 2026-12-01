@@ -160,3 +160,15 @@ mod tests {
         assert_eq!(ago(10), "сейчас");
     }
 }
+
+/// «34 МБ», «1,2 ГБ».
+pub fn bytes(n: u64) -> String {
+    let f = n as f64;
+    if f >= 1_073_741_824.0 {
+        format!("{} ГБ", dec1(f / 1_073_741_824.0))
+    } else if f >= 1_048_576.0 {
+        format!("{} МБ", (f / 1_048_576.0).round())
+    } else {
+        format!("{} КБ", (f / 1024.0).round().max(1.0))
+    }
+}

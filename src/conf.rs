@@ -35,6 +35,16 @@ pub struct Config {
     pub ask_model: String,
     /// Горячая клавиша вопроса к Claude, например «ctrl+shift+c».
     pub hotkey: String,
+    /// Горячая клавиша списка задач.
+    pub todo_hotkey: String,
+    /// Где у верхнего края стоит чёлка: «left», «center», «right».
+    pub anchor: String,
+    /// «Пульс»: до пяти адресов, которые проверяются раз в минуту (имя, адрес).
+    pub health: Vec<(String, String)>,
+    /// Живой остров: громкость, яркость, заряд, загрузки, сессии Claude.
+    pub island: bool,
+    /// Точки камеры и микрофона.
+    pub privacy: bool,
 }
 
 impl Default for Config {
@@ -54,6 +64,11 @@ impl Default for Config {
             right: "claude".into(),
             ask_model: "sonnet".into(),
             hotkey: "ctrl+shift+c".into(),
+            todo_hotkey: "ctrl+shift+t".into(),
+            anchor: "center".into(),
+            health: Vec::new(),
+            island: true,
+            privacy: true,
         }
     }
 }
@@ -94,6 +109,14 @@ pub fn load() -> (Config, bool) {
         right: v["right"].as_str().map(String::from).unwrap_or(d.right),
         ask_model: v["ask_model"].as_str().map(String::from).unwrap_or(d.ask_model),
         hotkey: v["hotkey"].as_str().map(String::from).unwrap_or(d.hotkey),
+        todo_hotkey: v["todo_hotkey"].as_str().map(String::from).unwrap_or(d.todo_hotkey),
+        anchor: v["anchor"].as_str().map(String::from).unwrap_or(d.anchor),
+        health: v["health"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| Some((x["name"].as_str().unwrap_or("").to_string(), x["url"].as_str()?.to_string()))).take(5).collect())
+            .unwrap_or_default(),
+        island: v["island"].as_bool().unwrap_or(d.island),
+        privacy: v["privacy"].as_bool().unwrap_or(d.privacy),
     };
     (c, false)
 }
@@ -114,6 +137,11 @@ pub fn save(c: &Config) {
         "right": c.right,
         "ask_model": c.ask_model,
         "hotkey": c.hotkey,
+        "todo_hotkey": c.todo_hotkey,
+        "anchor": c.anchor,
+        "health": c.health.iter().map(|(n, u)| json!({ "name": n, "url": u })).collect::<Vec<_>>(),
+        "island": c.island,
+        "privacy": c.privacy,
     });
     let _ = std::fs::create_dir_all(dir());
     if let Ok(text) = serde_json::to_string_pretty(&v) {

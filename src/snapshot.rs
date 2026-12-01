@@ -135,13 +135,19 @@ fn data() -> (Snapshot, Media, Telemetry, Ask) {
     };
 
     let a = Ask {
-        question: "Создай на рабочем столе папку Скрипты и положи туда скрипт, который чистит Temp".into(),
-        answer: "Готово:\n\n⟦ok|Папка: ~\\Desktop\\Скрипты⟧\n⟦ok|Файл: ~\\Desktop\\Скрипты\\clean-temp.ps1⟧\n\nСкрипт **удаляет файлы старше 7 дней** из `%TEMP%`:\n\n```powershell\nGet-ChildItem $env:TEMP -Recurse |\n  Where-Object LastWriteTime -lt (Get-Date).AddDays(-7) |\n  Remove-Item -Recurse -ErrorAction SilentlyContinue\n```\n\n- запуск: правый клик → *Выполнить с PowerShell*\n- ничего не трогает, кроме `Temp`".into(),
-        took: Some(3.2),
-        turns: 1,
+        turns: vec![
+            crate::ask::Turn { q: "Что такое ETag в двух словах?".into(), a: "Метка версии ответа сервера: клиент присылает её в `If-None-Match`, и если ничего не поменялось — сервер отвечает **304** без тела.".into(), err: None, took: Some(2.1) },
+            crate::ask::Turn {
+                q: "Создай на рабочем столе папку Скрипты и положи туда скрипт, который чистит Temp".into(),
+                a: "Готово:\n\n⟦ok|Папка: ~\\Desktop\\Скрипты⟧\n⟦ok|Файл: ~\\Desktop\\Скрипты\\clean-temp.ps1⟧\n\nСкрипт **удаляет файлы старше 7 дней** из `%TEMP%`:\n\n```powershell\nGet-ChildItem $env:TEMP -Recurse |\n  Where-Object LastWriteTime -lt (Get-Date).AddDays(-7) |\n  Remove-Item -Recurse -ErrorAction SilentlyContinue\n```".into(),
+                err: None,
+                took: Some(3.2),
+            },
+        ],
         follow: false,
         ..Default::default()
     };
+
     (s, m, tel, a)
 }
 
@@ -153,7 +159,7 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
     g.dpi = 192.0;
     let scale = 2.0;
     // (файл, раскрыта, режим, страница, настройки)
-    let scenes: [(&str, f32, Mode, usize, bool); 11] = [
+    let scenes: [(&str, f32, Mode, usize, bool); 19] = [
         ("collapsed", 0.0, Mode::Ci, 0, false),
         ("ci", 1.0, Mode::Ci, 0, false),
         ("build", 1.0, Mode::Ci, 3, false),
@@ -165,10 +171,19 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
         ("profile", 1.0, Mode::Ci, 4, false),
         ("repos", 1.0, Mode::Ci, 5, false),
         ("pocket", 1.0, Mode::Drop, 0, false),
+        ("sessions", 1.0, Mode::Claude, 0, false),
+        ("pulse", 1.0, Mode::Pulse, 0, false),
+        ("status", 1.0, Mode::Pulse, 0, false),
+        ("shelf", 1.0, Mode::Pocket, 0, false),
+        ("tasks", 1.0, Mode::Pocket, 0, false),
+        ("apps", 1.0, Mode::Pocket, 0, false),
+        ("island", 0.0, Mode::Ci, 0, false),
+        ("island-claude", 0.0, Mode::Ci, 0, false),
     ];
     for (name, x, mode, page, settings) in scenes {
         let eh = ui::panel_h(mode);
-        let (wd, hd) = ui::size(x, true, ui::panel_w(mode), eh);
+        let ex = extra(name, now());
+        let (wd, hd) = ui::size(x, true, ui::panel_w(mode), eh, ex.isl);
         let pocket = (mode == Mode::Drop).then(|| DropView { names: "отчёт-ноябрь.pdf и ещё 2".into(), stage: DropStage::Hover, cx: wd / 2.0 + 70.0, cy: 60.0 });
         let (wp, hp) = ((wd * scale).ceil() as i32 + 1, (hd * scale).ceil() as i32 + 1);
         let v = View {
@@ -191,6 +206,8 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
             ew: ui::panel_w(mode),
             dx: 0.0,
             drop: pocket,
+            ex,
+            field: Cell::new(None),
         };
         g.ensure_dib(wp, hp)?;
         g.begin(wp, hp)?;
@@ -199,4 +216,84 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
         g.save_png(&dir.join(format!("{name}.png")), wp, hp)?;
     }
     Ok(())
+}
+
+/// Выдуманные данные для новых панелей (сессии, пульс, карман, остров).
+fn extra(name: &str, now: i64) -> ui::Extra {
+    use crate::health::Check;
+    use crate::pocket::{Item, Kind, Pocket, Task};
+    let mut ex = ui::Extra { hooks_ok: true, tg_ok: true, ..Default::default() };
+    ex.net = Some((2_400_000.0, 180_000.0));
+    ex.net_hist = (0..30).map(|i| 25.0 + 20.0 * ((i as f32) * 0.7).sin().abs() + (i * 13 % 17) as f32).collect();
+    ex.battery = Some((76, true));
+    match name {
+        "sessions" => {
+            ex.sessions = vec![
+                ui::SessView { project: "api".into(), state: 1, message: "Разрешить запуск cargo test?".into(), since: now - 40 },
+                ui::SessView { project: "web".into(), state: 0, message: "Сделай тёмную тему для настроек".into(), since: now - 190 },
+                ui::SessView { project: "docs".into(), state: 2, message: "Обнови README под новый релиз".into(), since: now - 900 },
+                ui::SessView { project: "scripts".into(), state: 3, message: "Почистить старые логи".into(), since: now - 3600 },
+            ];
+        }
+        "pulse" | "status" => {
+            if name == "status" {
+                ex.health_detail = Some(2);
+            }
+            let hist = |ok: bool, base: u32| -> std::collections::VecDeque<Option<u32>> { (0..30).map(|i| if !ok && i > 26 { None } else { Some(base + (i * 37 % 60) as u32) }).collect() };
+            ex.health = vec![
+                Check { name: "acme.dev".into(), url: "https://acme.dev".into(), up: Some(true), status: 200, ms: 142, hist: hist(true, 110), since: now - 86400, err: String::new(), ..Default::default() },
+                Check { name: "api.acme.dev".into(), url: "https://api.acme.dev/health".into(), up: Some(true), status: 200, ms: 88, hist: hist(true, 60), since: now - 7200, err: String::new(), ..Default::default() },
+                Check {
+                    name: "status.acme.dev".into(),
+                    url: "https://status.acme.dev/api/sla.json".into(),
+                    up: Some(true),
+                    status: 200,
+                    ms: 310,
+                    hist: hist(true, 280),
+                    since: now - 3 * 86400,
+                    title: Some("Acme — состояние сервисов".into()),
+                    services: ["Сайт", "Магазин", "API", "Бот", "Почта", "CDN"].iter().enumerate().map(|(i, n)| crate::health::Service { name: (*n).into(), up: i != 3, uptime: Some(99.9 - i as f32 * 0.03), u24: Some(if i == 3 { 96.5 } else { 100.0 }), u7: Some(99.95 - i as f32 * 0.02), days: (0..30).map(|d| if d < 4 { None } else if (d * 7 + i) % 23 == 0 { Some(99.2) } else if i == 3 && d == 29 { Some(96.5) } else { Some(100.0) }).collect() }).collect(),
+                    ..Default::default()
+                },
+                Check { name: "staging.acme.dev".into(), url: "https://staging.acme.dev".into(), up: Some(false), status: 502, ms: 0, hist: hist(false, 200), since: now - 120, err: "ответ 502".into(), ..Default::default() },
+            ];
+        }
+        "shelf" | "tasks" => {
+            let item = |kind, v: &str, ago: i64| Item { kind, value: v.into(), at: now - ago };
+            ex.pocket = Pocket {
+                shelf: vec![
+                    item(Kind::File, "C:/Users/alice/Downloads/отчёт-ноябрь.pdf", 300),
+                    item(Kind::File, "C:/Users/alice/Pictures/Screenshots/Снимок 12.png", 900),
+                    item(Kind::Link, "https://github.com/acme/api/pull/42", 1800),
+                    item(Kind::Text, "Пароль Wi-Fi в переговорке — спросить у админа", 3600),
+                    item(Kind::File, "C:/Users/alice/Desktop/макет-v3.fig", 7200),
+                ],
+                tasks: vec![
+                    Task { text: "Ответить на ревью PR #42".into(), done: false, at: now - 600, done_at: 0 },
+                    Task { text: "Выложить релиз 0.3".into(), done: false, at: now - 3000, done_at: 0 },
+                    Task { text: "Купить бумагу для принтера".into(), done: true, at: now - 9000, done_at: now - 100 },
+                ],
+            };
+            ex.pocket_tab = if name == "tasks" { 1 } else { 0 };
+        }
+        "apps" => {
+            ex.pocket_tab = 2;
+            ex.apps = ["Google Chrome", "Telegram", "Visual Studio Code", "Spotify", "Figma", "Проводник", "Терминал", "Docker Desktop"]
+                .iter()
+                .enumerate()
+                .map(|(i, n)| ui::AppView { key: n.to_lowercase(), name: n.to_string(), on: i != 4 && i != 7, running: false })
+                .collect();
+        }
+        "island" => {
+            ex.isl = 1.0;
+            ex.island = Some(ui::IslandView { icon: "\u{E767}".into(), color: 0x58a6ff, title: "Громкость".into(), bar: Some(0.45), value: "45".into(), ..Default::default() });
+        }
+        "island-claude" => {
+            ex.isl = 1.0;
+            ex.island = Some(ui::IslandView { icon: "\u{E7BA}".into(), color: 0xd29922, title: "Claude ждёт разрешения".into(), sub: "api · Разрешить запуск cargo test?".into(), ..Default::default() });
+        }
+        "pocket" => ex.drop_left = false,
+        _ => {}
+    }
+    ex
 }

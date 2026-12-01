@@ -17,6 +17,8 @@ pub enum Kind {
     Quote,
     Rule,
     Tool(bool),
+    /// Вопрос в разговоре (пузырь справа).
+    Question,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,12 +100,12 @@ pub fn parse(md: &str) -> Vec<Block> {
         if t.starts_with(TOOL_OPEN) {
             flush(&mut para, &mut out);
             let inner = t.trim_start_matches(TOOL_OPEN).trim_end_matches(TOOL_CLOSE);
-            let (ok, text) = match inner.split_once('|') {
-                Some(("err", rest)) => (false, rest),
-                Some((_, rest)) => (true, rest),
-                None => (true, inner),
-            };
-            out.push(raw(Kind::Tool(ok), text.to_string()));
+            match inner.split_once('|') {
+                Some(("q", rest)) => out.push(raw(Kind::Question, rest.to_string())),
+                Some(("err", rest)) => out.push(raw(Kind::Tool(false), rest.to_string())),
+                Some((_, rest)) => out.push(raw(Kind::Tool(true), rest.to_string())),
+                None => out.push(raw(Kind::Tool(true), inner.to_string())),
+            }
             continue;
         }
         if t == "---" || t == "***" || t == "___" {

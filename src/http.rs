@@ -52,22 +52,30 @@ impl Http {
     }
 
     fn request(&self, method: &str, url: &str, headers: &[(&str, &str)], data: &[u8]) -> Result<Resp, String> {
-        let rest = url.strip_prefix("https://").ok_or("нужен https")?;
+        // https — как обычно; http — только для проверок «Пульса» (токены туда не ходят).
+        let (rest, secure) = match url.strip_prefix("https://") {
+            Some(r) => (r, true),
+            None => (url.strip_prefix("http://").ok_or("нужен http(s)")?, false),
+        };
         let (host, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
         };
+        let (host, port) = match host.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h, p.parse::<u16>().unwrap_or(443)),
+            _ => (host, if secure { 443 } else { 80 }),
+        };
         let net = |_| "нет связи".to_string();
         unsafe {
             let host_w = wide_z(host);
-            let conn = WinHttpConnect(self.session, PCWSTR(host_w.as_ptr()), 443, 0);
+            let conn = WinHttpConnect(self.session, PCWSTR(host_w.as_ptr()), port, 0);
             if conn.is_null() {
                 return Err("нет связи".into());
             }
             let _conn = Handle(conn);
             let path_w = wide_z(path);
             let method_w = wide_z(method);
-            let req = WinHttpOpenRequest(conn, PCWSTR(method_w.as_ptr()), PCWSTR(path_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
+            let req = WinHttpOpenRequest(conn, PCWSTR(method_w.as_ptr()), PCWSTR(path_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) });
             if req.is_null() {
                 return Err("нет связи".into());
             }

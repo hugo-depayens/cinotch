@@ -350,11 +350,59 @@ impl Gfx {
         }
     }
 
+    /// Цвет кисти без общей прозрачности (она уже учтена в `c`).
+    fn brush_alpha(&self, c: Col) {
+        unsafe { self.brush.SetColor(&D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 }) }
+    }
+
     fn color(&self, c: Col) {
         unsafe { self.brush.SetColor(&D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 * self.fade }) }
     }
 
     /// Чёлка: вогнутые «ушки» у верхнего края, скруглённый низ.
+    /// Сложить или вычесть фигуры: одна общая фигура — один градиент без швов.
+    pub fn combine(&self, a: &ID2D1Geometry, b: &ID2D1Geometry, mode: D2D1_COMBINE_MODE) -> Option<ID2D1Geometry> {
+        unsafe {
+            let out = self.d2d.CreatePathGeometry().ok()?;
+            let sink = out.Open().ok()?;
+            a.CombineWithGeometry(b, mode, None, 0.05, &sink).ok()?;
+            sink.Close().ok()?;
+            out.cast().ok()
+        }
+    }
+
+    /// Прорезь между ушком и чёлкой: ровный полукруг сверху (вершина на apex) и прямые стенки вниз.
+    pub fn slot(&self, xa: f32, xb: f32, apex: f32) -> Option<ID2D1Geometry> {
+        unsafe {
+            let r = (xb - xa) / 2.0;
+            let c = apex + r;
+            let circle: ID2D1Geometry = self.d2d.CreateEllipseGeometry(&D2D1_ELLIPSE { point: v2(xa + r, c), radiusX: r, radiusY: r }).ok()?.cast().ok()?;
+            let rect: ID2D1Geometry = self.d2d.CreateRectangleGeometry(&Rect::new(xa, c, xb - xa, 400.0).d2d()).ok()?.cast().ok()?;
+            self.combine(&circle, &rect, D2D1_COMBINE_MODE_UNION)
+        }
+    }
+
+    pub fn d2d_rect(&self, r: Rect) -> Result<ID2D1Geometry> {
+        unsafe { self.d2d.CreateRectangleGeometry(&r.d2d())?.cast() }
+    }
+
+    pub fn fill_any(&self, geo: &ID2D1Geometry, c: Col) {
+        self.color(c);
+        unsafe { self.rt.FillGeometry(geo, &self.brush, None::<&ID2D1Brush>) }
+    }
+
+    pub fn stroke_any(&self, geo: &ID2D1Geometry, c: Col, w: f32) {
+        self.color(c);
+        unsafe { self.rt.DrawGeometry(geo, &self.brush, w, &self.round) }
+    }
+
+    /// Вертикальная подсветка по любой фигуре (как `glow`).
+    pub fn glow_any(&self, geo: &ID2D1Geometry, c: Col, y0: f32, y1: f32) {
+        if let Ok(p) = geo.cast::<ID2D1PathGeometry>() {
+            self.glow(&p, c, y0, y1);
+        }
+    }
+
     pub fn notch(&self, x: f32, ear: f32, w: f32, h: f32, rb: f32) -> Result<ID2D1PathGeometry> {
         unsafe {
             let geo = self.d2d.CreatePathGeometry()?;
@@ -375,16 +423,6 @@ impl Gfx {
             sink.Close()?;
             Ok(geo)
         }
-    }
-
-    pub fn fill_geo(&self, geo: &ID2D1PathGeometry, c: Col) {
-        self.color(c);
-        unsafe { self.rt.FillGeometry(geo, &self.brush, None::<&ID2D1Brush>) }
-    }
-
-    pub fn stroke_geo(&self, geo: &ID2D1PathGeometry, c: Col, w: f32) {
-        self.color(c);
-        unsafe { self.rt.DrawGeometry(geo, &self.brush, w, &self.round) }
     }
 
     /// Подсветка снизу: прозрачно у y0 → цвет у y1.
@@ -625,6 +663,19 @@ impl Gfx {
             match &b.kind {
                 K::Tool(_) => it.h = 24.0,
                 K::Rule => it.h = 1.0,
+                K::Question => {
+                    // Пузырь справа: ширина по тексту, не шире трёх четвертей.
+                    let maxw = (w * 0.75 - 24.0).max(40.0);
+                    let Ok(layout) = (unsafe { self.dw.CreateTextLayout(&wide(&b.text), &self.md_fmt[0], maxw, 100_000.0) }) else { continue };
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    unsafe {
+                        let _ = layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 13.0 * 1.42, 13.0 * 1.1);
+                        let _ = layout.GetMetrics(&mut m);
+                    }
+                    it.x = w - m.widthIncludingTrailingWhitespace.min(maxw) - 14.0;
+                    it.h = m.height + 14.0;
+                    it.layout = Some(layout);
+                }
                 _ => {
                     let lw = (w - x - if pad > 0.0 { 10.0 } else { 0.0 }).max(20.0);
                     let Ok(layout) = (unsafe { self.dw.CreateTextLayout(&wide(&b.text), &self.md_fmt[fmt], lw, 100_000.0) }) else { continue };
@@ -681,8 +732,9 @@ impl Gfx {
         y
     }
 
-    /// Нарисовать разложенный ответ в `r`, прокрученный на `scroll`.
-    pub fn md_draw(&self, r: Rect, scroll: f32) {
+    /// Нарисовать разложенный ответ в `r`, прокрученный на `scroll`. `fresh` 0..1 — последний вопрос
+    /// ещё выезжает справа (анимация отправки).
+    pub fn md_draw(&self, r: Rect, scroll: f32, fresh: f32) {
         use crate::md::Kind as K;
         let Some(c) = &self.md else { return };
         if let Some((a, b)) = &self.md_brush {
@@ -692,13 +744,27 @@ impl Gfx {
             }
         }
         self.clip(r);
-        for it in &c.items {
+        let last_q = c.items.iter().rposition(|i| i.kind == K::Question);
+        for (idx, it) in c.items.iter().enumerate() {
             let y = r.y + it.y - scroll;
             if y + it.h < r.y - 2.0 || y > r.y + r.h + 2.0 {
                 continue;
             }
             let x = r.x + it.x;
             match &it.kind {
+                K::Question => {
+                    let k = if Some(idx) == last_q { fresh.clamp(0.0, 1.0) } else { 1.0 };
+                    let ease = 1.0 - (1.0 - k) * (1.0 - k);
+                    let dx = (1.0 - ease) * 28.0;
+                    let fade = self.fade;
+                    let bubble = Rect::new(x - 12.0 + dx, y, r.x + r.w - x + 12.0, it.h);
+                    self.color(rgb(0xd97757, 0.26 * ease));
+                    unsafe { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bubble.d2d(), radiusX: 13.0, radiusY: 13.0 }, &self.brush) }
+                    if let Some(layout) = &it.layout {
+                        self.brush_alpha(rgb(0xf0f3f6, 0.95 * ease * fade));
+                        unsafe { self.rt.DrawTextLayout(v2(x + dx, y + 7.0), layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE) }
+                    }
+                }
                 K::Rule => self.line(r.x, y, r.x + r.w, y, rgb(0xffffff, 0.12), 1.0),
                 K::Tool(ok) => {
                     let col = if *ok { 0x3fb950 } else { 0xff7b72 };
@@ -736,6 +802,86 @@ impl Gfx {
             }
         }
         self.unclip();
+    }
+
+    fn field_layout(&self, text: &str, w: f32) -> Option<IDWriteTextLayout> {
+        unsafe {
+            let l = self.dw.CreateTextLayout(&wide(text), &self.md_fmt[0], w.max(10.0), 10_000.0).ok()?;
+            let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 19.0, 14.5);
+            Some(l)
+        }
+    }
+
+    /// Высота текста поля ввода при ширине `w` (пустое — одна строка).
+    pub fn field_height(&self, text: &str, w: f32) -> f32 {
+        let Some(l) = self.field_layout(if text.is_empty() { " " } else { text }, w) else { return 19.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = l.GetMetrics(&mut m);
+        }
+        m.height.max(19.0)
+    }
+
+    /// Поле ввода: текст с переносом, выделение, курсор. `caret`/`sel` — в буквах. `dy` — прокрутка поля.
+    pub fn field(&self, text: &str, r: Rect, dy: f32, caret: usize, sel: Option<(usize, usize)>, show_caret: bool, c: Col) {
+        let Some(l) = self.field_layout(text, r.w) else { return };
+        let u16_at = |i: usize| -> u32 { text.chars().take(i).map(|ch| ch.len_utf16() as u32).sum() };
+        self.clip(r.grow(1.0));
+        unsafe {
+            if let Some((a, b)) = sel {
+                let mut buf = [DWRITE_HIT_TEST_METRICS::default(); 16];
+                let mut n = 0u32;
+                let (s0, s1) = (u16_at(a), u16_at(b));
+                if l.HitTestTextRange(s0, s1 - s0, r.x, r.y - dy, Some(&mut buf), &mut n).is_ok() {
+                    for h in &buf[..(n as usize).min(16)] {
+                        self.rrect(Rect::new(h.left, h.top, h.width.max(3.0), h.height), 3.0, rgb(0xd97757, 0.45));
+                    }
+                }
+            }
+            self.color(c);
+            self.rt.DrawTextLayout(v2(r.x, r.y - dy), &l, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            if show_caret {
+                let (mut x, mut y) = (0.0f32, 0.0f32);
+                let mut m = DWRITE_HIT_TEST_METRICS::default();
+                if l.HitTestTextPosition(u16_at(caret), false, &mut x, &mut y, &mut m).is_ok() {
+                    self.line(r.x + x, r.y - dy + y + 2.0, r.x + x, r.y - dy + y + m.height.max(17.0) - 2.0, rgb(0xffffff, 0.95), 1.4);
+                }
+            }
+        }
+        self.unclip();
+    }
+
+    /// Положение курсора (DIP от начала поля), чтобы прокрутить поле к нему.
+    pub fn field_caret_y(&self, text: &str, w: f32, caret: usize) -> f32 {
+        let Some(l) = self.field_layout(text, w) else { return 0.0 };
+        let pos: u32 = text.chars().take(caret).map(|ch| ch.len_utf16() as u32).sum();
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            let _ = l.HitTestTextPosition(pos, false, &mut x, &mut y, &mut m);
+        }
+        y
+    }
+
+    /// Щелчок в поле: какая буква под точкой (px, py от начала текста).
+    pub fn field_hit(&self, text: &str, w: f32, px: f32, py: f32) -> usize {
+        let Some(l) = self.field_layout(text, w) else { return 0 };
+        let (mut trailing, mut inside) = (BOOL(0), BOOL(0));
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            if l.HitTestPoint(px, py, &mut trailing, &mut inside, &mut m).is_err() {
+                return text.chars().count();
+            }
+        }
+        let pos16 = m.textPosition + if trailing.as_bool() { m.length } else { 0 };
+        let mut acc = 0u32;
+        for (i, ch) in text.chars().enumerate() {
+            if acc >= pos16 {
+                return i;
+            }
+            acc += ch.len_utf16() as u32;
+        }
+        text.chars().count()
     }
 
     pub fn text(&self, s: &str, f: Font, r: Rect, c: Col) {
@@ -780,6 +926,25 @@ impl Gfx {
         self.circle(cx, cy, r, rgb(0x30363d, 1.0));
         let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
         self.text(&letter, Font::SmallC, Rect::new(cx - r, cy - r, 2.0 * r, 2.0 * r), rgb(0xc9d1d9, 1.0));
+    }
+
+    /// Картинка (иконка программы, файла) по ключу, вписанная в прямоугольник; false — картинки ещё нет.
+    pub fn image(&mut self, key: &str, bytes: Option<&Arc<Vec<u8>>>, r: Rect, a: f32) -> bool {
+        if !self.bitmaps.contains_key(key) {
+            let Some(b) = bytes else { return false };
+            let bm = self.decode(b).ok();
+            self.bitmaps.insert(key.to_string(), bm);
+        }
+        let Some(Some((bmp, brush))) = self.bitmaps.get(key) else { return false };
+        unsafe {
+            let sz = bmp.GetSize();
+            let k = (r.w / sz.width.max(1.0)).min(r.h / sz.height.max(1.0));
+            let m = Matrix3x2::scale(k, k) * Matrix3x2::translation(r.x + (r.w - sz.width * k) / 2.0, r.y + (r.h - sz.height * k) / 2.0);
+            brush.SetTransform(&m);
+            brush.SetOpacity(a * self.fade);
+            self.rt.FillRectangle(&r.d2d(), brush);
+        }
+        true
     }
 
     /// Сохранить нарисованное (левый верхний угол w×h) в PNG с прозрачностью — для картинок README.

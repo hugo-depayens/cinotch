@@ -75,6 +75,8 @@ pub fn install() -> Result<PathBuf, String> {
 
 pub fn uninstall() {
     crate::conf::set_autostart_path(&installed_exe(), false);
+    // Хуки Claude Code (если подключали) — убрать, чужие настройки не трогаются.
+    let _ = crate::hooks::uninstall_at(&crate::hooks::settings_path());
     for lnk in shortcut_paths() {
         let _ = std::fs::remove_file(lnk);
     }

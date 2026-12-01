@@ -1,20 +1,27 @@
 //! CiNotch — чёлка под камерой: статусы GitHub Actions и коммиты организации.
 #![windows_subsystem = "windows"]
 
+mod apps;
 mod conf;
 mod drop;
+mod edit;
 mod gfx;
 mod gh;
 mod http;
 mod ask;
 mod install;
 mod md;
+mod health;
+mod hooks;
 mod media;
+mod osd;
 mod snapshot;
+mod pocket;
 mod sys;
 mod tg;
 mod ui;
 mod util;
+mod watch;
 
 use conf::Config;
 use gfx::Gfx;
@@ -23,7 +30,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, Ordering};
-use ui::{Act, Hit, Mode, View, LEFTS, PAGES, POLLS, RIGHTS};
+use edit::{LineEdit, Move};
+use ui::{Act, EditTarget, Hit, IslandView, Mode, View, LEFTS, PAGES, POLLS, RIGHTS};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -44,8 +52,14 @@ const WM_APP_MEDIA_MSG: u32 = media::WM_APP_MEDIA;
 const WM_APP_ASK_MSG: u32 = ask::WM_APP_ASK;
 /// Кадр анимации: шлёт поток, который ждёт обновления экрана (DwmFlush) — движение в такт монитору.
 const WM_APP_FRAME: u32 = 0x8000 + 8;
+/// Иконки программ и файлов посчитаны в фоне.
+const WM_APP_ICONS: u32 = 0x8000 + 12;
 const HOTKEY_ASK: i32 = 1;
 const HOTKEY_ESC: i32 = 2;
+const HOTKEY_TODO: i32 = 3;
+/// Стрелки ←→↑↓ (4..=7), пока панель раскрыта.
+const HOTKEY_ARROW: i32 = 4;
+const ARROWS: [VIRTUAL_KEY; 4] = [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN];
 
 /// Имя exe процесса, которому принадлежит окно (в нижнем регистре).
 fn window_exe(h: HWND) -> String {
@@ -212,6 +226,7 @@ struct App {
     idle_at: Instant,
     /// Esc закрывает панель: клавиша перехватывается, только пока панель раскрыта по вашему желанию.
     esc_on: bool,
+    arrows_on: bool,
     /// Какое окно было впереди, когда открыли вопрос: ушли в другое — прячемся.
     fg_open: isize,
     /// Сколько проверок подряд впереди полноэкранное окно (прячемся не сразу).
@@ -234,6 +249,61 @@ struct App {
     reach: f32,
     reach_target: f32,
     cursor: (f32, f32),
+    /// «Живой остров»: что показать, до какого времени, что делать по щелчку; и пружина вытягивания.
+    island: Option<(IslandView, Instant, IslandAct)>,
+    isl: f32,
+    isl_vel: f32,
+    osd: Arc<osd::OsdShared>,
+    health: Arc<health::HealthShared>,
+    /// «Карман»: полка и задачи; вкладка; поле ввода панели (задача, адрес).
+    bag: pocket::Pocket,
+    pocket_tab: usize,
+    health_detail: Option<usize>,
+    edit: Option<(EditTarget, LineEdit)>,
+    /// Поле ввода на экране и его прокрутка — для щелчков в тексте; тянем выделение мышью.
+    field_geo: Option<(gfx::Rect, f32)>,
+    selecting: bool,
+    /// Сессии Claude Code (через хуки).
+    sessions: Vec<hooks::Session>,
+    hooks_ok: bool,
+    recorder: Arc<apps::Recorder>,
+    apps_list: Vec<(apps::AppEntry, bool)>,
+    icons: std::collections::HashMap<String, Arc<Vec<u8>>>,
+    icons_rx: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    icons_asked: std::collections::HashSet<String>,
+    timer: Option<i64>,
+    net: Option<(f64, f64)>,
+    net_prev: Option<(Instant, u64, u64)>,
+    net_hist: std::collections::VecDeque<f64>,
+    battery: Option<(u8, bool)>,
+    /// Куда тянется «остров» (1 — показан); анимация идёт, пока не доехал.
+    isl_tgt: f32,
+    tg_ok: bool,
+    drop_left: bool,
+    drop_text: bool,
+    /// Перенос чёлки мышью: где нажали (экран), за какую точку держим окно, плавный доезд на место.
+    press: Option<(i32, i32)>,
+    moving: Option<(i32, i32)>,
+    win: (i32, i32, i32, i32),
+    slide: Option<(i32, i32, Instant)>,
+    /// Нажали на файл полки — если потянут, вытаскиваем его наружу.
+    shelf_press: Option<(usize, i32, i32)>,
+    watch: Arc<watch::WatchShared>,
+    camera: bool,
+    mic: bool,
+}
+
+/// Что делает щелчок по «острову».
+#[derive(Clone, Debug)]
+enum IslandAct {
+    None,
+    Mode(Mode),
+    Session(String),
+    Pocket(usize),
+}
+
+fn key_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
 /// Поток кадров: пока идёт анимация, раз за обновление экрана просит окно нарисовать следующий кадр.
@@ -360,7 +430,7 @@ impl App {
         let drop_mode = self.mode == Mode::Drop;
         let ew = ui::panel_w(self.mode);
         let eh = if drop_mode { ui::DH + self.reach } else { ui::panel_h(self.mode) };
-        let (wd, hd) = ui::size(self.x.max(0.0), ui::has_sides(&cfg), ew, eh);
+        let (wd, hd) = ui::size(self.x.max(0.0), ui::has_sides(&cfg), ew, eh, self.isl.clamp(0.0, 1.2));
         // «Кармашку» нужен запас по бокам (он съезжает за курсором) и снизу (ореол, ловящий курсор).
         let margin = if drop_mode { ui::PULL } else { 0.0 };
         let (wd, hd) = (wd + 2.0 * margin, hd + if drop_mode { 44.0 } else { 0.0 });
@@ -372,6 +442,7 @@ impl App {
             p.cy = self.cursor.1;
             p
         });
+        let ex = self.extra();
         let view = View {
             x: self.x,
             page: self.page,
@@ -392,6 +463,8 @@ impl App {
             ew,
             dx,
             drop: pocket,
+            ex,
+            field: std::cell::Cell::new(None),
         };
         if let Err(e) = self.g.ensure_dib(wp, hp).and_then(|_| self.g.begin(wp, hp)) {
             log(&format!("begin {wp}x{hp}: {e}"));
@@ -405,13 +478,145 @@ impl App {
             ui::draw(&mut self.g, &view, &snap, &cfg, &media, &tele, &ask)
         };
         self.ask_max = view.ask_max.get();
+        self.field_geo = view.field.get();
         if let Err(e) = self.g.end() {
             log(&format!("end: {e}"));
         }
         self.hits = hits;
+        let (x, y) = self.position(wp, &cfg.anchor);
+        self.win = (x, y, wp, hp);
+        self.g.present(self.hwnd, x, y, wp, hp);
+    }
+
+    /// Где окно: у верхнего края по центру, слева или справа; пока тянут — за курсором; после — доезжает.
+    fn position(&mut self, wp: i32, anchor: &str) -> (i32, i32) {
         let r = self.mon.rect;
-        let x = r.left + ((r.right - r.left) - wp) / 2;
-        self.g.present(self.hwnd, x, r.top, wp, hp);
+        if let Some((gx, gy)) = self.moving {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            return (pt.x - gx, pt.y - gy);
+        }
+        let pad = (12.0 * self.scale) as i32;
+        let x = match anchor {
+            "left" => r.left + pad,
+            "right" => r.right - wp - pad,
+            _ => r.left + ((r.right - r.left) - wp) / 2,
+        };
+        let y = r.top;
+        if let Some((fx, fy, t)) = self.slide {
+            let k = (t.elapsed().as_secs_f32() / 0.28).min(1.0);
+            if k >= 1.0 {
+                self.slide = None;
+            } else {
+                let e = 1.0 - (1.0 - k).powi(3);
+                return (fx + ((x - fx) as f32 * e) as i32, fy + ((y - fy) as f32 * e) as i32);
+            }
+        }
+        (x, y)
+    }
+
+    /// Данные для новых панелей.
+    fn extra(&mut self) -> ui::Extra {
+        let sys_open = self.mode == Mode::Sys && self.target > 0.5;
+        // Сеть и батарея — раз в 2 с и только при открытой «Системе» (опрос сетевых карт не бесплатный).
+        if sys_open && self.net_prev.is_none_or(|(t, _, _)| t.elapsed() >= Duration::from_secs(2)) {
+            let (rx, tx) = osd::net_bytes();
+            let now = Instant::now();
+            if let Some((t, r0, t0)) = self.net_prev {
+                let dt = (now - t).as_secs_f64();
+                let down = rx.saturating_sub(r0) as f64 / dt;
+                self.net = Some((down, tx.saturating_sub(t0) as f64 / dt));
+                self.net_hist.push_back(down);
+                while self.net_hist.len() > 30 {
+                    self.net_hist.pop_front();
+                }
+            }
+            self.net_prev = Some((now, rx, tx));
+            self.battery = osd::battery();
+        }
+        let st = |s: &hooks::SessState| match s {
+            hooks::SessState::Working => 0,
+            hooks::SessState::Waiting => 1,
+            hooks::SessState::Done => 2,
+            hooks::SessState::Ended => 3,
+        };
+        ui::Extra {
+            island: self.island.as_ref().map(|i| i.0.clone()),
+            isl: self.isl.clamp(0.0, 1.15),
+            sessions: self.sessions.iter().map(|s| ui::SessView { project: s.project.clone(), state: st(&s.state), message: s.message.clone(), since: s.since }).collect(),
+            hooks_ok: self.hooks_ok,
+            health: self.health.checks.lock().unwrap().clone(),
+            pocket: self.bag.clone(),
+            pocket_tab: self.pocket_tab,
+            health_detail: self.health_detail,
+            apps: self.apps_list.iter().map(|(a, on)| ui::AppView { key: a.key.clone(), name: a.name.clone(), on: *on, running: false }).collect(),
+            icons: self.icons.clone(),
+            camera: self.camera && self.cfg().privacy,
+            mic: self.mic && self.cfg().privacy,
+            timer: self.timer,
+            net: if sys_open { self.net } else { None },
+            battery: if sys_open { self.battery } else { None },
+            net_hist: {
+                let max = self.net_hist.iter().copied().fold(1.0, f64::max);
+                self.net_hist.iter().map(|d| (d / max * 100.0) as f32).collect()
+            },
+            edit: self.edit.clone(),
+            tg_ok: self.tg_ok,
+            drop_left: self.drop_left,
+            drop_text: self.drop_text,
+            live: true,
+        }
+    }
+
+    /// Показать «остров» на `secs` секунд.
+    fn notify(&mut self, v: IslandView, secs: f32, act: IslandAct) {
+        if !self.cfg().island {
+            return;
+        }
+        self.island = Some((v, Instant::now() + Duration::from_secs_f32(secs), act));
+    }
+
+    /// Иконки программ и файлов — в фоне, по мере готовности.
+    fn want_icons(&mut self, list: Vec<(String, apps::AppEntry)>) {
+        let need: Vec<(String, apps::AppEntry)> = list.into_iter().filter(|(k, _)| !self.icons.contains_key(k) && self.icons_asked.insert(k.clone())).collect();
+        if need.is_empty() {
+            return;
+        }
+        let rx = self.icons_rx.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            for (k, e) in need {
+                if let Some(png) = apps::icon_png(&e, 64) {
+                    rx.lock().unwrap().push((k, png));
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_ICONS, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn shelf_icons(&mut self) {
+        let list = self
+            .bag
+            .shelf
+            .iter()
+            .filter(|i| i.kind == pocket::Kind::File)
+            .map(|i| (format!("file:{}", i.value), apps::AppEntry { exe: i.value.clone(), aumid: None, name: String::new(), key: i.value.to_lowercase() }))
+            .collect();
+        self.want_icons(list);
+    }
+
+    fn refresh_apps(&mut self) {
+        let keep: std::collections::HashMap<String, bool> = self.apps_list.iter().map(|(a, on)| (a.key.clone(), *on)).collect();
+        self.apps_list = self.recorder.pending().into_iter().map(|a| {
+            let on = keep.get(&a.key).copied().unwrap_or(true);
+            (a, on)
+        }).collect();
+        let list = self.apps_list.iter().map(|(a, _)| (format!("app:{}", a.key), a.clone())).collect();
+        self.want_icons(list);
     }
 
     fn animating(&self) -> bool {
@@ -422,6 +627,10 @@ impl App {
             || self.reach != self.reach_target
             || (self.mode == Mode::Ask && self.ask_scroll != self.ask_tgt)
             || self.pocket.as_ref().is_some_and(|p| p.stage == ui::DropStage::Hover)
+            || self.isl_vel != 0.0
+            || (self.isl_tgt - self.isl).abs() > 0.001
+            || self.moving.is_some()
+            || self.slide.is_some()
     }
 
     fn schedule(&mut self) {
@@ -452,7 +661,7 @@ impl App {
         } else if playing {
             // Свёрнута: в ушке пляшет эквалайзер, ему хватает 10 кадров в секунду.
             100
-        } else if self.pocket_until.is_some() {
+        } else if self.pocket_until.is_some() || self.island.is_some() {
             100
         } else if self.peek_until.is_some() {
             100
@@ -477,9 +686,11 @@ impl App {
         self.peek_auto = false;
         self.pull_target = 0.0;
         self.reach_target = 0.0;
-        if self.mode == Mode::Ask {
+        self.edit = None;
+        if self.focus {
             self.set_focusable(false);
         }
+        self.ask.st.lock().unwrap().list = false;
     }
 
     /// Окно обычно не берёт фокус (чтобы не мешать работе); для ввода вопроса — берёт.
@@ -512,6 +723,53 @@ impl App {
         self.fg_open = unsafe { GetForegroundWindow() }.0 as isize;
     }
 
+    /// Горячая клавиша задач: «Карман» → «Задачи», курсор сразу в поле новой задачи.
+    fn open_tasks(&mut self) {
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        if self.hidden {
+            self.hidden = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        self.switch(Mode::Pocket);
+        self.pocket_tab = 1;
+        self.start_edit(EditTarget::Task);
+        self.fg_open = fg;
+    }
+
+    /// Стрелка при раскрытой панели: ↑↓ — вкладки слева, ←→ — страницы внутри вкладки.
+    fn arrow(&mut self, k: usize) {
+        let fwd = k == 1 || k == 3;
+        self.settings = false;
+        if k < 2 {
+            match self.mode {
+                Mode::Ci => {
+                    self.page = if fwd { (self.page + 1) % PAGES } else { (self.page + PAGES - 1) % PAGES };
+                    return;
+                }
+                Mode::Pocket => {
+                    self.pocket_tab = if fwd { (self.pocket_tab + 1) % 3 } else { (self.pocket_tab + 2) % 3 };
+                    if self.pocket_tab == 2 {
+                        self.refresh_apps();
+                    }
+                    return;
+                }
+                Mode::Pulse if self.health_detail.is_some() => {
+                    self.health_detail = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Вкладки по кругу; «Спросить Claude» пропускаем — там поле забрало бы стрелки (для него Ctrl+Shift+C).
+        let tabs: Vec<Mode> = ui::TABS.iter().map(|t| t.0).filter(|m| *m != Mode::Ask).collect();
+        let i = tabs.iter().position(|m| *m == self.mode).unwrap_or(0);
+        let n = tabs.len();
+        let next = tabs[if fwd { (i + 1) % n } else { (i + n - 1) % n }];
+        self.switch(next);
+    }
+
     /// Esc ловим глобально, только пока панель раскрыта не сама (не по событию CI).
     fn sync_esc(&mut self) {
         let want = self.target > 0.5 && !self.peek_auto && !self.hidden && !self.pinned;
@@ -525,55 +783,134 @@ impl App {
                 }
             }
         }
+        // Стрелки — тоже, но не пока печатают: тогда они двигают курсор в поле.
+        let arrows = want && self.x > 0.5 && self.edit.is_none() && self.mode != Mode::Ask && self.moving.is_none();
+        if arrows != self.arrows_on {
+            unsafe {
+                for (k, vk) in ARROWS.iter().enumerate() {
+                    if arrows {
+                        let _ = RegisterHotKey(Some(self.hwnd), HOTKEY_ARROW + k as i32, HOT_KEY_MODIFIERS(0), vk.0 as u32);
+                    } else {
+                        let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ARROW + k as i32);
+                    }
+                }
+            }
+            self.arrows_on = arrows;
+        }
     }
 
     fn send_ask(&mut self) {
-        let text: String = self.ask.st.lock().unwrap().input.iter().collect();
+        let text = self.ask.st.lock().unwrap().input.text();
         let model = self.cfg().ask_model;
         self.ask.send(text, &model);
     }
 
-    /// Ввод с клавиатуры в поле вопроса.
-    fn ask_char(&mut self, ch: u16) {
-        match ch {
-            0x0D => return self.send_ask(),
-            0x16 => {
-                if let Some(t) = paste_text(self.hwnd) {
-                    let mut a = self.ask.st.lock().unwrap();
-                    let at = a.caret.min(a.input.len());
-                    let clean: Vec<char> = t.chars().map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c }).collect();
-                    let n = clean.len();
-                    a.input.splice(at..at, clean);
-                    a.caret = at + n;
+    /// Поле, в котором сейчас печатают: поле панели (задача, адрес) или вопрос к Claude.
+    fn with_field<R>(&mut self, f: impl FnOnce(&mut LineEdit) -> R) -> Option<R> {
+        if let Some((_, e)) = self.edit.as_mut() {
+            return Some(f(e));
+        }
+        if self.mode == Mode::Ask && self.focus {
+            let mut a = self.ask.st.lock().unwrap();
+            return Some(f(&mut a.input));
+        }
+        None
+    }
+
+    fn start_edit(&mut self, t: EditTarget) {
+        if self.edit.as_ref().map(|(x, _)| *x) != Some(t) {
+            self.edit = Some((t, LineEdit::default()));
+        }
+        self.set_focusable(true);
+        self.fg_open = unsafe { GetForegroundWindow() }.0 as isize;
+    }
+
+    fn end_edit(&mut self) {
+        self.edit = None;
+        if self.mode != Mode::Ask && self.focus {
+            self.set_focusable(false);
+        }
+    }
+
+    /// Enter: отправить вопрос, добавить задачу или адрес.
+    fn submit(&mut self) {
+        match self.edit.as_ref().map(|(t, e)| (*t, e.text())) {
+            Some((EditTarget::Task, t)) => {
+                self.bag.add_task(&t);
+                self.bag.save();
+                if let Some((_, e)) = self.edit.as_mut() {
+                    e.clear();
                 }
             }
-            0x03 => {
-                let a = self.ask.st.lock().unwrap();
-                if !a.answer.is_empty() {
-                    copy_text(self.hwnd, &md::for_copy(&a.answer));
+            Some((EditTarget::Health, t)) => match health::normalize(&t) {
+                Some(url) => {
+                    let name = health::name_of(&url);
+                    self.edit(|c| {
+                        if c.health.len() < health::MAX && !c.health.iter().any(|(_, u)| *u == url) {
+                            c.health.push((name, url));
+                        }
+                    });
+                    let list = self.cfg().health;
+                    self.health.set_targets(&list);
+                    self.end_edit();
+                }
+                None => self.notify(IslandView { icon: "\u{E7BA}".into(), color: 0xd29922, title: "Не похоже на адрес".into(), sub: "например: example.com или http://10.0.0.5:8080/health".into(), ..Default::default() }, 3.0, IslandAct::None),
+            },
+            None if self.mode == Mode::Ask => self.send_ask(),
+            None => {}
+        }
+    }
+
+    fn copy_answer(&mut self) {
+        let text = self.ask.st.lock().unwrap().last_answer();
+        if !text.is_empty() {
+            copy_text(self.hwnd, &text);
+            self.ask.st.lock().unwrap().copied = Some(Instant::now());
+        }
+    }
+
+    fn scroll_ask(&mut self, d: f32) {
+        let max = self.ask_max;
+        let mut a = self.ask.st.lock().unwrap();
+        let base = if a.follow { max } else { a.scroll };
+        a.scroll = (base + d).clamp(0.0, max);
+        a.follow = a.scroll >= max - 1.0;
+    }
+
+    /// Символ с клавиатуры (WM_CHAR): буквы, Enter, Ctrl+A/C/X/V, Backspace.
+    fn type_char(&mut self, ch: u16) {
+        match ch {
+            0x0D => {
+                let multi = self.edit.is_none() && self.mode == Mode::Ask;
+                if multi && key_down(VK_SHIFT) {
+                    self.with_field(|e| e.insert("\n"));
+                } else {
+                    self.submit();
+                }
+            }
+            0x01 => {
+                self.with_field(|e| e.select_all());
+            }
+            0x03 => match self.with_field(|e| e.selected()).flatten() {
+                Some(t) => copy_text(self.hwnd, &t),
+                None if self.edit.is_none() && self.mode == Mode::Ask => self.copy_answer(),
+                None => {}
+            },
+            0x18 => {
+                if let Some(Some(t)) = self.with_field(|e| e.cut()) {
+                    copy_text(self.hwnd, &t);
+                }
+            }
+            0x16 => {
+                if let Some(t) = paste_text(self.hwnd) {
+                    self.with_field(|e| e.insert(&t));
                 }
             }
             0x08 => {
-                let mut a = self.ask.st.lock().unwrap();
-                if a.caret > 0 && a.caret <= a.input.len() {
-                    let at = a.caret - 1;
-                    a.input.remove(at);
-                    a.caret = at;
-                }
+                self.with_field(|e| e.backspace(false));
             }
             0x7F => {
-                // Ctrl+Backspace — стереть слово.
-                let mut a = self.ask.st.lock().unwrap();
-                let mut at = a.caret.min(a.input.len());
-                while at > 0 && a.input[at - 1] == ' ' {
-                    at -= 1;
-                }
-                while at > 0 && a.input[at - 1] != ' ' {
-                    at -= 1;
-                }
-                let end = a.caret.min(a.input.len());
-                a.input.drain(at..end);
-                a.caret = at;
+                self.with_field(|e| e.backspace(true));
             }
             c if c < 0x20 => {}
             c if (0xD800..0xDC00).contains(&c) => self.high = Some(c),
@@ -582,47 +919,76 @@ impl App {
                     Some(h) if (0xDC00..0xE000).contains(&c) => String::from_utf16_lossy(&[h, c]),
                     _ => String::from_utf16_lossy(&[c]),
                 };
-                let mut a = self.ask.st.lock().unwrap();
-                for chr in s.chars() {
-                    let at = a.caret.min(a.input.len());
-                    a.input.insert(at, chr);
-                    a.caret = at + 1;
-                }
+                self.with_field(|e| e.insert(&s));
             }
         }
     }
 
-    fn ask_key(&mut self, vk: u16) -> bool {
-        let mut a = self.ask.st.lock().unwrap();
-        match VIRTUAL_KEY(vk) {
-            VK_LEFT => a.caret = a.caret.saturating_sub(1),
-            VK_RIGHT => a.caret = (a.caret + 1).min(a.input.len()),
-            VK_HOME => a.caret = 0,
-            VK_END => a.caret = a.input.len(),
-            VK_DELETE => {
-                let at = a.caret;
-                if at < a.input.len() {
-                    a.input.remove(at);
-                }
-            }
-            VK_UP | VK_PRIOR => {
-                a.scroll = (if a.follow { self.ask_max } else { a.scroll }) - if vk == VK_PRIOR.0 { 120.0 } else { 40.0 };
-                a.scroll = a.scroll.max(0.0);
-                a.follow = false;
-            }
-            VK_DOWN | VK_NEXT => {
-                a.scroll += if vk == VK_NEXT.0 { 120.0 } else { 40.0 };
-                if a.scroll >= self.ask_max {
-                    a.follow = true;
-                }
+    /// Клавиши (WM_KEYDOWN): стрелки, Home/End, Delete — с Shift выделяют, с Ctrl — по словам.
+    fn key(&mut self, vk: u16) -> bool {
+        let (ctrl, shift) = (key_down(VK_CONTROL), key_down(VK_SHIFT));
+        let vk = VIRTUAL_KEY(vk);
+        // В однострочном вопросе ↑/↓ листают разговор.
+        if matches!(vk, VK_UP | VK_DOWN) && self.edit.is_none() && self.mode == Mode::Ask && !self.ask.st.lock().unwrap().input.chars.contains(&'\n') {
+            self.scroll_ask(if vk == VK_UP { -40.0 } else { 40.0 });
+            return true;
+        }
+        let m = match vk {
+            VK_LEFT => Some(Move::Left),
+            VK_RIGHT => Some(Move::Right),
+            VK_HOME => Some(Move::Home),
+            VK_END => Some(Move::End),
+            VK_UP => Some(Move::Up),
+            VK_DOWN => Some(Move::Down),
+            _ => None,
+        };
+        if let Some(m) = m {
+            return self.with_field(|e| e.go(m, shift, ctrl)).is_some();
+        }
+        match vk {
+            VK_DELETE => self.with_field(|e| e.delete(ctrl)).is_some(),
+            VK_PRIOR | VK_NEXT if self.mode == Mode::Ask => {
+                self.scroll_ask(if vk == VK_PRIOR { -160.0 } else { 160.0 });
+                true
             }
             VK_ESCAPE => {
-                drop(a);
-                self.collapse();
-                return true;
+                self.escape();
+                true
             }
-            _ => return false,
+            _ => false,
         }
+    }
+
+    /// Esc: сначала закрыть поле ввода или список чатов, потом панель.
+    fn escape(&mut self) {
+        if self.edit.is_some() {
+            self.end_edit();
+            return;
+        }
+        if self.mode == Mode::Pulse && self.health_detail.is_some() {
+            self.health_detail = None;
+            return;
+        }
+        {
+            let mut a = self.ask.st.lock().unwrap();
+            if self.mode == Mode::Ask && a.list {
+                a.list = false;
+                return;
+            }
+        }
+        self.collapse();
+    }
+
+    /// Щелчок в поле ввода: курсор в эту букву (с Shift — выделить), двойной — слово.
+    fn field_click(&mut self, p: (f32, f32), double: bool) -> bool {
+        let Some((r, dy)) = self.field_geo else { return false };
+        if !r.grow(6.0).contains(Some(p)) {
+            return false;
+        }
+        let text = self.with_field(|e| e.text()).unwrap_or_default();
+        let i = self.g.field_hit(&text, r.w, p.0 - r.x, p.1 - r.y + dy);
+        let shift = key_down(VK_SHIFT);
+        self.with_field(|e| if double { e.select_word(i) } else { e.place(i, shift) });
         true
     }
 
@@ -707,10 +1073,43 @@ impl App {
         }
         self.sys.want_gpu.store(self.target > 0.5 && self.mode == Mode::Sys, Ordering::Relaxed);
 
-        if self.mode == Mode::Ask && self.target > 0.5 && !self.pinned {
+        if self.focus && self.target > 0.5 && !self.pinned {
             let fg = unsafe { GetForegroundWindow() }.0 as isize;
             if fg != self.hwnd.0 as isize && fg != self.fg_open {
-                self.collapse();
+                if self.mode == Mode::Ask {
+                    self.collapse();
+                } else {
+                    self.end_edit();
+                }
+            }
+        }
+        // «Остров»: пружина с лёгким перелётом, как у живого острова; истёк — убираем.
+        if let Some((_, until, _)) = &self.island {
+            if now >= *until {
+                self.island = None;
+            }
+        }
+        {
+            let tgt = if self.island.is_some() && self.target < 0.5 && self.moving.is_none() { 1.0 } else { 0.0 };
+            self.isl_tgt = tgt;
+            let (k, c) = (300.0f32, 2.0 * 300.0f32.sqrt() * 0.62);
+            for _ in 0..steps {
+                let a = k * (tgt - self.isl) - c * self.isl_vel;
+                self.isl_vel += a * h;
+                self.isl += self.isl_vel * h;
+            }
+            if (tgt - self.isl).abs() < 0.002 && self.isl_vel.abs() < 0.02 {
+                self.isl = tgt;
+                self.isl_vel = 0.0;
+            }
+        }
+        if let Some(end) = self.timer {
+            if util::now() >= end {
+                self.timer = None;
+                unsafe {
+                    let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
+                }
+                self.notify(IslandView { icon: "\u{E916}".into(), color: 0xd29922, title: "Время вышло".into(), sub: "таймер".into(), ..Default::default() }, 10.0, IslandAct::None);
             }
         }
         if now - self.idle_at > Duration::from_secs(5) {
@@ -865,9 +1264,137 @@ impl App {
             Act::AskSend => self.send_ask(),
             Act::AskStop => self.ask.stop(),
             Act::AskReset => self.ask.reset(),
-            Act::AskCopy => {
-                let text = md::for_copy(&self.ask.st.lock().unwrap().answer);
-                copy_text(self.hwnd, &text);
+            Act::AskCopy => self.copy_answer(),
+            Act::Tab(mode) => self.switch(mode),
+            Act::AskList => {
+                let mut a = self.ask.st.lock().unwrap();
+                a.list = !a.list;
+            }
+            Act::AskOpen(id) => {
+                self.ask.open(id);
+                self.ask_scroll = 0.0;
+            }
+            Act::AskDelete(id) => self.ask.delete(id),
+            Act::AskFill(t) => {
+                self.open_ask();
+                self.ask.st.lock().unwrap().input.set(&t);
+            }
+            Act::PocketTab(i) => {
+                self.pocket_tab = i;
+                self.end_edit();
+                if i == 2 {
+                    self.refresh_apps();
+                }
+            }
+            Act::TaskToggle(i) => {
+                self.bag.toggle_task(i);
+                self.bag.save();
+            }
+            Act::TaskDelete(i) => {
+                if i < self.bag.tasks.len() {
+                    self.bag.tasks.remove(i);
+                    self.bag.save();
+                }
+            }
+            Act::Edit(t) => self.start_edit(t),
+            Act::HealthDelete(i) => {
+                self.edit(|c| {
+                    if i < c.health.len() {
+                        c.health.remove(i);
+                    }
+                });
+                let list = self.cfg().health;
+                self.health.set_targets(&list);
+            }
+            Act::HealthOpen(i) => {
+                if let Some((_, u)) = self.cfg().health.get(i) {
+                    open_url(&health::origin(u));
+                }
+            }
+            Act::HealthDetail(d) => self.health_detail = d,
+            Act::ShelfOpen(i) => {
+                if let Some(it) = self.bag.shelf.get(i).cloned() {
+                    match it.kind {
+                        pocket::Kind::File => unsafe {
+                            ShellExecuteW(None, w!("open"), &HSTRING::from(it.value.as_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                        },
+                        pocket::Kind::Link => open_url(&it.value),
+                        pocket::Kind::Text => {
+                            copy_text(self.hwnd, &it.value);
+                            self.notify(IslandView { icon: "\u{E8C8}".into(), color: 0x3fb950, title: "Скопировано".into(), sub: it.title(), ..Default::default() }, 1.6, IslandAct::None);
+                        }
+                    }
+                }
+            }
+            Act::ShelfDelete(i) => {
+                if i < self.bag.shelf.len() {
+                    self.bag.shelf.remove(i);
+                    self.bag.save();
+                }
+            }
+            Act::AppToggle(i) => {
+                if let Some(a) = self.apps_list.get_mut(i) {
+                    a.1 = !a.1;
+                }
+            }
+            Act::AppsLaunch => {
+                let list: Vec<apps::AppEntry> = self.apps_list.iter().filter(|(_, on)| *on).map(|(a, _)| a.clone()).collect();
+                let n = list.len();
+                apps::launch_wave(list);
+                self.notify(IslandView { icon: "\u{E7F4}".into(), color: 0x3fb950, title: format!("Открываю {n} {}", util::plural(n as i64, "программу", "программы", "программ")), sub: "прошлая сессия".into(), ..Default::default() }, 3.0, IslandAct::None);
+                self.collapse();
+            }
+            Act::Session(i) => {
+                if let Some(sess) = self.sessions.get(i).cloned() {
+                    if hooks::focus(&sess) {
+                        self.collapse();
+                    }
+                }
+            }
+            Act::Hooks => {
+                if !self.hooks_ok {
+                    let exe = if install::installed_exe().exists() { install::installed_exe() } else { std::env::current_exe().unwrap_or_default() };
+                    match hooks::install_at(&hooks::settings_path(), &exe) {
+                        Ok(()) => {
+                            self.hooks_ok = true;
+                            self.notify(IslandView { icon: "\u{E73E}".into(), color: 0x3fb950, title: "Claude Code подключён".into(), sub: "новые сессии появятся во вкладке «Сессии»".into(), ..Default::default() }, 4.0, IslandAct::None);
+                        }
+                        Err(e) => self.notify(IslandView { icon: "\u{E711}".into(), color: 0xf85149, title: "Не получилось подключить".into(), sub: e, ..Default::default() }, 5.0, IslandAct::None),
+                    }
+                }
+            }
+            Act::Island => self.edit(|c| c.island = !c.island),
+            Act::Privacy => self.edit(|c| c.privacy = !c.privacy),
+            Act::Anchor => {
+                self.edit(|c| {
+                    c.anchor = match c.anchor.as_str() {
+                        "center" => "left",
+                        "left" => "right",
+                        _ => "center",
+                    }
+                    .into()
+                });
+                let (x, y, _, _) = self.win;
+                self.slide = Some((x, y, Instant::now()));
+            }
+            Act::IslandClick => {
+                let act = self.island.take().map(|i| i.2).unwrap_or(IslandAct::None);
+                match act {
+                    IslandAct::Mode(m) => self.switch(m),
+                    IslandAct::Session(id) => {
+                        if let Some(sess) = self.sessions.iter().find(|x| x.id == id).cloned() {
+                            hooks::focus(&sess);
+                        }
+                    }
+                    IslandAct::Pocket(tab) => {
+                        self.switch(Mode::Pocket);
+                        self.pocket_tab = tab;
+                        if tab == 2 {
+                            self.refresh_apps();
+                        }
+                    }
+                    IslandAct::None => self.target = 1.0,
+                }
             }
             Act::Model(m) => self.edit(|c| c.ask_model = m),
             Act::RightMode => self.edit(|c| {
@@ -907,25 +1434,58 @@ impl App {
         }
     }
 
+    /// Открыть вкладку (не сворачивая, если уже раскрыта).
+    fn switch(&mut self, mode: Mode) {
+        if mode == Mode::Ask {
+            return self.open_ask();
+        }
+        self.edit = None;
+        if self.focus {
+            self.set_focusable(false);
+        }
+        self.mode = mode;
+        self.settings = false;
+        self.target = 1.0;
+        self.hover_since = None;
+        self.peek_until = None;
+        if mode == Mode::Pocket {
+            self.shelf_icons();
+            if self.pocket_tab == 2 {
+                self.refresh_apps();
+            }
+        }
+    }
+
     /// Курсор с файлом: куда съехать «кармашку» и насколько вытянуться вниз.
     fn follow_cursor(&mut self) {
         let (px, py) = self.dnd.lock().unwrap().pt;
-        let center = self.mon.rect.left + (self.mon.rect.right - self.mon.rect.left) / 2;
-        let dx = (px - center) as f32 / self.scale;
-        let dy = (py - self.mon.rect.top) as f32 / self.scale;
+        let (wx, wy, wp, _) = self.win;
+        let dx = (px - (wx + wp / 2)) as f32 / self.scale;
+        let dy = (py - wy) as f32 / self.scale;
         self.cursor = (dx, dy);
         self.pull_target = (dx * 0.45).clamp(-ui::PULL, ui::PULL);
         self.reach_target = (dy - (ui::DH - 18.0)).clamp(0.0, 34.0);
+        // Половина «кармашка» под курсором: слева — полка, справа — Telegram.
+        self.drop_left = dx - self.pull < 0.0;
     }
 
     fn on_drag(&mut self, what: usize) {
         match what {
             drop::DRAG_ENTER => {
-                let files = self.dnd.lock().unwrap().files.clone();
+                let (files, text) = {
+                    let d = self.dnd.lock().unwrap();
+                    (d.files.clone(), d.text.clone())
+                };
+                self.drop_text = text.is_some();
+                self.tg_ok = tg::available();
                 if self.mode == Mode::Ask {
                     self.set_focusable(false);
                 }
-                self.pocket = Some(ui::DropView { names: summary(&files), stage: ui::DropStage::Hover, cx: 0.0, cy: 0.0 });
+                let names = match &text {
+                    Some(t) => util::first_line(t).chars().take(60).collect(),
+                    None => summary(&files),
+                };
+                self.pocket = Some(ui::DropView { names, stage: ui::DropStage::Hover, cx: 0.0, cy: 0.0 });
                 self.pocket_until = None;
                 self.mode = Mode::Drop;
                 self.settings = false;
@@ -942,18 +1502,39 @@ impl App {
                 }
             }
             drop::DRAG_DROP => {
-                let files: Vec<std::path::PathBuf> = self.dnd.lock().unwrap().files.iter().filter(|p| p.is_file()).cloned().collect();
+                let (all, text) = {
+                    let d = self.dnd.lock().unwrap();
+                    (d.files.clone(), d.text.clone())
+                };
                 self.pull_target = 0.0;
                 self.reach_target = 0.0;
-                if let Some(p) = self.pocket.as_mut() {
-                    if files.is_empty() {
-                        p.stage = ui::DropStage::Failed("Папки Telegram не принимает — только файлы".into());
-                        self.pocket_until = Some(Instant::now() + Duration::from_secs(3));
-                    } else {
-                        p.names = summary(&files);
-                        p.stage = ui::DropStage::Sending;
-                        tg::send(self.hwnd.0 as isize, files);
+                let to_shelf = text.is_some() || self.drop_left || !self.tg_ok;
+                let stage = if let Some(t) = text {
+                    self.bag.put(pocket::classify(&t), t);
+                    self.bag.save();
+                    ui::DropStage::Shelved
+                } else if to_shelf {
+                    // На полку — и файлы, и папки (как ссылки на место).
+                    for f in all.iter().rev() {
+                        self.bag.put(pocket::Kind::File, f.to_string_lossy().to_string());
                     }
+                    self.bag.save();
+                    self.shelf_icons();
+                    ui::DropStage::Shelved
+                } else {
+                    let files: Vec<std::path::PathBuf> = all.iter().filter(|p| p.is_file()).cloned().collect();
+                    if files.is_empty() {
+                        ui::DropStage::Failed("Папки Telegram не принимает — только файлы".into())
+                    } else {
+                        tg::send(self.hwnd.0 as isize, files);
+                        ui::DropStage::Sending
+                    }
+                };
+                if let Some(p) = self.pocket.as_mut() {
+                    if stage != ui::DropStage::Sending {
+                        self.pocket_until = Some(Instant::now() + Duration::from_millis(if stage == ui::DropStage::Shelved { 1400 } else { 3000 }));
+                    }
+                    p.stage = stage;
                 }
             }
             _ => {}
@@ -966,9 +1547,147 @@ impl App {
         self.hits.iter().rev().find(|h| h.r.contains(p))
     }
 
+    /// Отпустили перенесённую чёлку: экран под курсором, место — левая, средняя или правая треть.
+    fn finish_move(&mut self) {
+        if self.moving.take().is_none() {
+            return;
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let mons = monitors();
+        let idx = mons.iter().position(|m| pt.x >= m.rect.left && pt.x < m.rect.right && pt.y >= m.rect.top && pt.y < m.rect.bottom).unwrap_or(0);
+        if let Some(m) = mons.get(idx) {
+            let third = (m.rect.right - m.rect.left) / 3;
+            let anchor = if pt.x < m.rect.left + third {
+                "left"
+            } else if pt.x > m.rect.right - third {
+                "right"
+            } else {
+                "center"
+            };
+            self.edit(|c| {
+                c.monitor = idx as u32;
+                c.anchor = anchor.into();
+            });
+        }
+        let (x, y, _, _) = self.win;
+        self.place();
+        self.slide = Some((x, y, Instant::now()));
+    }
+
+    /// Громкость, яркость, наушники, зарядка — на «остров».
+    fn on_osd(&mut self, e: osd::Osd) {
+        let v = match e {
+            osd::Osd::Volume { pct, muted } => IslandView {
+                icon: if muted || pct == 0 { "\u{E74F}" } else { "\u{E767}" }.into(),
+                color: 0x58a6ff,
+                title: if muted { "Без звука".into() } else { "Громкость".into() },
+                bar: Some(if muted { 0.0 } else { pct as f32 / 100.0 }),
+                value: format!("{pct}"),
+                ..Default::default()
+            },
+            osd::Osd::Brightness(pct) => IslandView { icon: "\u{E706}".into(), color: 0xf2cc60, title: "Яркость".into(), bar: Some(pct as f32 / 100.0), value: format!("{pct}"), ..Default::default() },
+            osd::Osd::Device { name, battery } => IslandView {
+                icon: "\u{E7F6}".into(),
+                color: 0xa371f7,
+                title: name,
+                sub: "звук теперь здесь".into(),
+                value: battery.map(|b| format!("{b}%")).unwrap_or_default(),
+                ..Default::default()
+            },
+            osd::Osd::Power { charging, pct } => IslandView {
+                icon: if charging { "\u{E945}" } else { "\u{E850}" }.into(),
+                color: if charging { 0x3fb950 } else { 0x8b949e },
+                title: if charging { "Заряжается".into() } else { "От батареи".into() },
+                bar: Some(pct as f32 / 100.0),
+                value: format!("{pct}%"),
+                ..Default::default()
+            },
+            osd::Osd::BatteryLow(pct) => IslandView { icon: "\u{E850}".into(), color: 0xf85149, title: "Батарея садится".into(), sub: "подключите зарядку".into(), value: format!("{pct}%"), ..Default::default() },
+        };
+        let secs = if v.bar.is_some() && v.title != "Заряжается" && v.title != "От батареи" { 1.6 } else { 4.0 };
+        self.notify(v, secs, IslandAct::None);
+    }
+
+    /// Камера и микрофон, свежие загрузки и скриншоты.
+    fn on_watch(&mut self, what: usize) {
+        if what == watch::EV_PRIVACY {
+            let p = self.watch.privacy.lock().unwrap().clone();
+            let (cam, mic) = (!p.camera.is_empty(), !p.mic.is_empty());
+            if self.cfg().privacy {
+                if cam && !self.camera {
+                    self.notify(IslandView { icon: "\u{E714}".into(), color: 0x3fb950, title: "Камера включена".into(), sub: p.camera.join(", "), ..Default::default() }, 3.0, IslandAct::None);
+                } else if mic && !self.mic {
+                    self.notify(IslandView { icon: "\u{E720}".into(), color: 0xf0883e, title: "Микрофон включён".into(), sub: p.mic.join(", "), ..Default::default() }, 3.0, IslandAct::None);
+                }
+            }
+            self.camera = cam;
+            self.mic = mic;
+            return;
+        }
+        let evs = std::mem::take(&mut *self.watch.events.lock().unwrap());
+        for e in evs {
+            match e {
+                watch::Fresh::Downloading { name, bytes } => {
+                    self.notify(IslandView { icon: "\u{E896}".into(), color: 0x58a6ff, title: "Скачивается".into(), sub: name, value: util::bytes(bytes), ..Default::default() }, 2.5, IslandAct::None);
+                }
+                watch::Fresh::Downloaded { path, bytes } => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    self.bag.put(pocket::Kind::File, path.to_string_lossy().to_string());
+                    self.bag.save();
+                    self.shelf_icons();
+                    self.notify(IslandView { icon: "\u{E896}".into(), color: 0x3fb950, title: "Скачано — на полке".into(), sub: name, value: util::bytes(bytes), ..Default::default() }, 5.0, IslandAct::Pocket(0));
+                }
+                watch::Fresh::Screenshot { path } => {
+                    self.bag.put(pocket::Kind::File, path.to_string_lossy().to_string());
+                    self.bag.save();
+                    self.shelf_icons();
+                    self.notify(IslandView { icon: "\u{E722}".into(), color: 0xa371f7, title: "Скриншот — на полке".into(), sub: "потяните его из «Кармана» куда нужно".into(), ..Default::default() }, 4.0, IslandAct::Pocket(0));
+                }
+            }
+        }
+    }
+
     fn menu(&mut self) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
+            let wide = |t: &str| util::wide_z(t);
+            // Таймер: 5–60 минут; идёт — можно остановить.
+            if let Ok(tm) = CreatePopupMenu() {
+                for (id, m) in [(101usize, 5), (102, 10), (103, 15), (104, 25), (105, 45), (106, 60)] {
+                    let t = wide(&format!("{m} мин"));
+                    let _ = AppendMenuW(tm, MF_STRING, id, PCWSTR(t.as_ptr()));
+                }
+                if self.timer.is_some() {
+                    let _ = AppendMenuW(tm, MF_SEPARATOR, 0, PCWSTR::null());
+                    let _ = AppendMenuW(tm, MF_STRING, 110, w!("Остановить"));
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, tm.0 as usize, w!("Таймер"));
+            }
+            // Где стоит чёлка: у верхнего края слева, по центру, справа; и на каком экране.
+            if let Ok(pm) = CreatePopupMenu() {
+                let a = self.cfg().anchor;
+                for (id, key, label) in [(121usize, "left", "Слева"), (122, "center", "По центру"), (123, "right", "Справа")] {
+                    let t = wide(label);
+                    let _ = AppendMenuW(pm, if a == key { MF_STRING | MF_CHECKED } else { MF_STRING }, id, PCWSTR(t.as_ptr()));
+                }
+                let n = monitors().len();
+                if n > 1 {
+                    let _ = AppendMenuW(pm, MF_SEPARATOR, 0, PCWSTR::null());
+                    let cur = self.cfg().monitor as usize;
+                    for k in 0..n.min(6) {
+                        let t = wide(&if k == 0 { "Основной экран".to_string() } else { format!("Экран {}", k + 1) });
+                        let _ = AppendMenuW(pm, if k == cur { MF_STRING | MF_CHECKED } else { MF_STRING }, 130 + k, PCWSTR(t.as_ptr()));
+                    }
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, pm.0 as usize, w!("Положение"));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, 1, w!("Обновить сейчас"));
             let _ = AppendMenuW(menu, MF_STRING, 2, w!("Настройки"));
             let _ = AppendMenuW(menu, MF_STRING, 3, w!("Файл настроек"));
@@ -977,7 +1696,7 @@ impl App {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, self.hwnd, None).0;
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, self.hwnd, None).0 as usize;
             let _ = DestroyMenu(menu);
             match cmd {
                 1 => self.act(Act::Refresh),
@@ -992,8 +1711,29 @@ impl App {
                     ShellExecuteW(None, w!("open"), w!("notepad.exe"), &p, PCWSTR::null(), SW_SHOWNORMAL);
                 }
                 4 => self.act(Act::Quit),
+                101..=106 => {
+                    let m = [5, 10, 15, 25, 45, 60][cmd - 101];
+                    self.timer = Some(util::now() + m * 60);
+                    self.notify(IslandView { icon: "\u{E916}".into(), color: 0xd29922, title: format!("Таймер на {m} мин"), sub: "остаток — в чёлке справа".into(), ..Default::default() }, 2.0, IslandAct::None);
+                }
+                110 => self.timer = None,
+                121..=123 => {
+                    let key = ["left", "center", "right"][cmd - 121];
+                    self.edit(|c| c.anchor = key.into());
+                    let (x, y, _, _) = self.win;
+                    self.slide = Some((x, y, Instant::now()));
+                }
+                130..=135 => {
+                    let k = (cmd - 130) as u32;
+                    self.edit(|c| c.monitor = k);
+                    let (x, y, _, _) = self.win;
+                    self.place();
+                    self.slide = Some((x, y, Instant::now()));
+                }
                 _ => {}
             }
+            self.render();
+            self.schedule();
         }
     }
 }
@@ -1059,6 +1799,47 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let s = app.scale;
             app.mouse = Some((lo(lp) as f32 / s, hi(lp) as f32 / s));
+            if app.moving.is_some() {
+                app.render();
+                return LRESULT(0);
+            }
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let far = |x: i32, y: i32| (pt.x - x).abs() + (pt.y - y).abs() > 6;
+            // Потянули свёрнутую чёлку — переносим окно за курсором.
+            if let Some((x, y)) = app.press {
+                if far(x, y) && key_down(VK_LBUTTON) {
+                    app.press = None;
+                    let (wx, wy, _, _) = app.win;
+                    app.moving = Some((x - wx, y - wy));
+                    app.target = 0.0;
+                    app.hover_since = None;
+                    SetCapture(hwnd);
+                    app.render();
+                    app.schedule();
+                    return LRESULT(0);
+                }
+            }
+            // Потянули файл с полки — вытаскиваем его в другое окно.
+            if let Some((i, x, y)) = app.shelf_press {
+                if far(x, y) && key_down(VK_LBUTTON) {
+                    app.shelf_press = None;
+                    if let Some(path) = app.bag.shelf.get(i).filter(|it| it.kind == pocket::Kind::File).map(|it| std::path::PathBuf::from(&it.value)) {
+                        let dnd = app.dnd.clone();
+                        drop::drag_out(&path, &dnd);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            if app.selecting {
+                if let (Some((r, dy)), Some(p)) = (app.field_geo, app.mouse) {
+                    let text = app.with_field(|e| e.text()).unwrap_or_default();
+                    let i = app.g.field_hit(&text, r.w, p.0 - r.x, p.1 - r.y + dy);
+                    app.with_field(|e| e.place(i, true));
+                    app.render();
+                }
+                return LRESULT(0);
+            }
             if let (Some(bar), Some((mx, _))) = (app.drag, app.mouse) {
                 app.seek = Some(((mx - bar.x) / bar.w).clamp(0.0, 1.0));
                 app.render();
@@ -1073,7 +1854,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.peek_auto = false;
             app.leave_at = None;
             let on_notch = app.hit_at(app.mouse).is_some_and(|h| h.act == Act::Expand);
-            if app.target < 0.5 && app.hover_since.is_none() && on_notch {
+            if app.target < 0.5 && app.hover_since.is_none() && on_notch && app.press.is_none() {
                 app.hover_since = Some(Instant::now());
             } else if !on_notch && app.target < 0.5 {
                 app.hover_since = None;
@@ -1083,7 +1864,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            if app.drag.is_some() {
+            if app.drag.is_some() || app.moving.is_some() || app.selecting {
                 return LRESULT(0);
             }
             app.inside = false;
@@ -1095,19 +1876,63 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.schedule();
             LRESULT(0)
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let s = app.scale;
             let p = Some((lo(lp) as f32 / s, hi(lp) as f32 / s));
-            if let Some(Act::Seek(bar)) = app.hit_at(p).map(|h| h.act.clone()) {
-                app.drag = Some(bar);
-                app.seek = p.map(|(mx, _)| ((mx - bar.x) / bar.w).clamp(0.0, 1.0));
-                SetCapture(hwnd);
-                app.render();
-                app.schedule();
+            let double = msg == WM_LBUTTONDBLCLK;
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            match app.hit_at(p).map(|h| h.act.clone()) {
+                Some(Act::Seek(bar)) => {
+                    app.drag = Some(bar);
+                    app.seek = p.map(|(mx, _)| ((mx - bar.x) / bar.w).clamp(0.0, 1.0));
+                    SetCapture(hwnd);
+                }
+                Some(Act::Expand) => app.press = Some((pt.x, pt.y)),
+                Some(Act::AskFocus) => {
+                    if !app.focus || app.mode != Mode::Ask {
+                        app.open_ask();
+                    }
+                    app.render();
+                    if app.field_click(p.unwrap_or_default(), double) {
+                        app.selecting = !double;
+                        SetCapture(hwnd);
+                    }
+                }
+                Some(Act::Edit(t)) => {
+                    app.start_edit(t);
+                    app.render();
+                    if app.field_click(p.unwrap_or_default(), double) {
+                        app.selecting = !double;
+                        SetCapture(hwnd);
+                    }
+                }
+                Some(Act::ShelfOpen(i)) => app.shelf_press = Some((i, pt.x, pt.y)),
+                _ => {}
             }
+            app.render();
+            app.schedule();
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if app.moving.is_some() {
+                app.finish_move();
+                app.render();
+                app.schedule();
+                return LRESULT(0);
+            }
+            if app.selecting {
+                app.selecting = false;
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
+            if let Some((i, _, _)) = app.shelf_press.take() {
+                app.act(Act::ShelfOpen(i));
+                return LRESULT(0);
+            }
+            if app.press.take().is_some() {
+                return LRESULT(0);
+            }
             if app.drag.take().is_some() {
                 let _ = ReleaseCapture();
                 if let Some(f) = app.seek.take() {
@@ -1120,8 +1945,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let s = app.scale;
             let p = Some((lo(lp) as f32 / s, hi(lp) as f32 / s));
-            if let Some(a) = app.hit_at(p).map(|h| h.act.clone()) {
-                app.act(a);
+            match app.hit_at(p).map(|h| h.act.clone()) {
+                Some(Act::AskFocus | Act::Edit(_)) | None => {}
+                Some(a) => app.act(a),
             }
             LRESULT(0)
         }
@@ -1136,18 +1962,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEWHEEL if app.mode == Mode::Ask && app.target > 0.5 => {
             let d = ((wp.0 >> 16) & 0xffff) as u16 as i16 as f32;
-            let max = app.ask_max;
-            {
-                let mut a = app.ask.st.lock().unwrap();
-                let base = if a.follow { max } else { a.scroll };
-                a.scroll = (base - d / 120.0 * 56.0).clamp(0.0, max);
-                a.follow = a.scroll >= max - 1.0;
-            }
+            app.scroll_ask(-d / 120.0 * 56.0);
             app.tick();
             LRESULT(0)
         }
         WM_HOTKEY => {
-            if wp.0 as i32 == HOTKEY_ESC || (app.mode == Mode::Ask && app.target > 0.5 && app.focus) {
+            if wp.0 as i32 == HOTKEY_ESC {
+                app.escape();
+            } else if (HOTKEY_ARROW..HOTKEY_ARROW + 4).contains(&(wp.0 as i32)) {
+                app.arrow((wp.0 as i32 - HOTKEY_ARROW) as usize);
+            } else if wp.0 as i32 == HOTKEY_TODO {
+                if app.mode == Mode::Pocket && app.pocket_tab == 1 && app.target > 0.5 && app.focus {
+                    app.collapse();
+                } else {
+                    app.open_tasks();
+                }
+            } else if app.mode == Mode::Ask && app.target > 0.5 && app.focus {
                 app.collapse();
             } else {
                 app.open_ask();
@@ -1156,14 +1986,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.schedule();
             LRESULT(0)
         }
-        WM_CHAR if app.mode == Mode::Ask && app.focus => {
-            app.ask_char((wp.0 & 0xffff) as u16);
+        WM_CHAR if app.focus => {
+            app.type_char((wp.0 & 0xffff) as u16);
             app.render();
             app.schedule();
             LRESULT(0)
         }
-        WM_KEYDOWN if app.mode == Mode::Ask && app.focus => {
-            if app.ask_key((wp.0 & 0xffff) as u16) {
+        WM_KEYDOWN if app.focus => {
+            if app.key((wp.0 & 0xffff) as u16) {
                 app.render();
                 app.schedule();
                 return LRESULT(0);
@@ -1171,9 +2001,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_ACTIVATE => {
-            // Клик мимо панели вопросов — прячемся (ответ не теряется: горячая клавиша откроет его снова).
-            if (wp.0 & 0xffff) == 0 && app.mode == Mode::Ask && app.target > 0.5 {
-                app.collapse();
+            // Клик мимо панели вопросов — прячемся (разговор не теряется); мимо поля в панели — поле закрывается.
+            if (wp.0 & 0xffff) == 0 && app.target > 0.5 {
+                if app.mode == Mode::Ask {
+                    app.collapse();
+                } else if app.edit.is_some() {
+                    app.end_edit();
+                }
                 app.render();
                 app.schedule();
             }
@@ -1200,7 +2034,74 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(1)
         }
-        WM_MOUSEACTIVATE => LRESULT(if app.mode == Mode::Ask { MA_ACTIVATE } else { MA_NOACTIVATE } as isize),
+        WM_MOUSEACTIVATE => LRESULT(if app.mode == Mode::Ask || app.focus { MA_ACTIVATE } else { MA_NOACTIVATE } as isize),
+        WM_APP_ICONS => {
+            let got = std::mem::take(&mut *app.icons_rx.lock().unwrap());
+            for (k, png) in got {
+                app.icons.insert(k, Arc::new(png));
+            }
+            app.render();
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            let Some(payload) = hooks::copydata(lp) else { return DefWindowProcW(hwnd, msg, wp, lp) };
+            let payload = payload.to_vec();
+            let ann = hooks::apply(&mut app.sessions, &payload, util::now());
+            match ann {
+                Some(hooks::Announce::Done(project)) => {
+                    let id = app.sessions.first().map(|s| s.id.clone()).unwrap_or_default();
+                    app.notify(IslandView { icon: "\u{E73E}".into(), color: 0x3fb950, title: "Claude закончил".into(), sub: project, ..Default::default() }, 6.0, IslandAct::Session(id));
+                }
+                Some(hooks::Announce::Waiting(project, message)) => {
+                    let id = app.sessions.first().map(|s| s.id.clone()).unwrap_or_default();
+                    let sub = if message.is_empty() { project } else { format!("{project} · {message}") };
+                    app.notify(IslandView { icon: "\u{E7BA}".into(), color: 0xd29922, title: "Claude ждёт разрешения".into(), sub, ..Default::default() }, 12.0, IslandAct::Session(id));
+                }
+                None => {}
+            }
+            app.render();
+            app.schedule();
+            LRESULT(1)
+        }
+        WM_POWERBROADCAST => {
+            if osd::on_power(&app.osd, hwnd.0 as isize, wp.0, lp.0) {
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        osd::WM_APP_OSD => {
+            let evs = std::mem::take(&mut *app.osd.queue.lock().unwrap());
+            for e in evs {
+                app.on_osd(e);
+            }
+            app.render();
+            app.schedule();
+            LRESULT(0)
+        }
+        health::WM_APP_HEALTH => {
+            let ch = std::mem::take(&mut *app.health.changes.lock().unwrap());
+            for (name, up) in ch {
+                let v = if up {
+                    IslandView { icon: "\u{E95E}".into(), color: 0x3fb950, title: "Снова работает".into(), sub: name, ..Default::default() }
+                } else {
+                    IslandView { icon: "\u{E95E}".into(), color: 0xf85149, title: "Не отвечает".into(), sub: name, ..Default::default() }
+                };
+                app.notify(v, 8.0, IslandAct::Mode(Mode::Pulse));
+            }
+            app.render();
+            app.schedule();
+            LRESULT(0)
+        }
+        watch::WM_APP_WATCH => {
+            app.on_watch(wp.0);
+            app.render();
+            app.schedule();
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => {
+            app.recorder.save_now();
+            LRESULT(1)
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_TIMECHANGE => {
             app.tz = util::tz_offset();
             app.place();
@@ -1235,6 +2136,18 @@ fn close_running() {
 fn main() {
     if std::env::args().any(|a| a == "--statusline") {
         sys::statusline();
+        return;
+    }
+    if std::env::args().any(|a| a == "--hook") {
+        hooks::hook_cli();
+        return;
+    }
+    if std::env::args().any(|a| a == "--claude-hooks") {
+        // Подключить сессии Claude Code (то же, что кнопка в чёлке): хуки в ~/.claude/settings.json, с копией файла.
+        let exe = if install::installed_exe().exists() { install::installed_exe() } else { std::env::current_exe().unwrap_or_default() };
+        if let Err(e) = hooks::install_at(&hooks::settings_path(), &exe) {
+            conf::log_error(&format!("хуки Claude Code: {e}"));
+        }
         return;
     }
     if std::env::args().any(|a| a == "--diag") {
@@ -1306,7 +2219,7 @@ fn main() {
         let Ok(module) = GetModuleHandleW(None) else { return };
         let hinst: HINSTANCE = module.into();
         let class = CLASS;
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
+        let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
         RegisterClassW(&wc);
         let hwnd = match CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("CiNotch"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst), None) {
             Ok(h) => h,
@@ -1321,6 +2234,7 @@ fn main() {
         let (media_state, media_tx) = media::spawn(hwnd.0 as isize);
         let sys_shared = sys::spawn();
         let ask_shared = ask::new(hwnd.0 as isize);
+        let sh_cfg = sh.cfg.lock().unwrap().clone();
         let (frames, frame_thread) = spawn_frames(hwnd.0 as isize);
         let dnd = Arc::new(Mutex::new(drop::DragState::default()));
         let target = drop::Target::new(hwnd.0 as isize, dnd.clone());
@@ -1370,6 +2284,7 @@ fn main() {
             ask_max: 0.0,
             idle_at: now,
             esc_on: false,
+            arrows_on: false,
             fg_open: 0,
             fs_hits: 0,
             peek_auto: false,
@@ -1387,7 +2302,54 @@ fn main() {
             reach: 0.0,
             reach_target: 0.0,
             cursor: (0.0, 0.0),
+            island: None,
+            isl: 0.0,
+            isl_vel: 0.0,
+            osd: osd::spawn(hwnd.0 as isize),
+            health: health::spawn(hwnd.0 as isize, &sh_cfg.health),
+            bag: pocket::Pocket::load(),
+            pocket_tab: 0,
+            health_detail: None,
+            edit: None,
+            field_geo: None,
+            selecting: false,
+            sessions: Vec::new(),
+            hooks_ok: hooks::installed_at(&hooks::settings_path()),
+            recorder: apps::spawn_recorder(),
+            apps_list: Vec::new(),
+            icons: std::collections::HashMap::new(),
+            icons_rx: Arc::new(Mutex::new(Vec::new())),
+            icons_asked: std::collections::HashSet::new(),
+            timer: None,
+            net: None,
+            net_prev: None,
+            net_hist: std::collections::VecDeque::new(),
+            battery: None,
+            isl_tgt: 0.0,
+            tg_ok: false,
+            drop_left: false,
+            drop_text: false,
+            press: None,
+            moving: None,
+            win: (0, 0, 0, 0),
+            slide: None,
+            shelf_press: None,
+            watch: watch::spawn(hwnd.0 as isize),
+            camera: false,
+            mic: false,
         });
+        osd::register_power(hwnd.0 as isize);
+        // Прошлая сессия: если есть что открыть — предложим «островом».
+        {
+            let n = app.recorder.pending().len();
+            if n > 0 {
+                app.notify(
+                    IslandView { icon: "\u{E7F4}".into(), color: 0x58a6ff, title: format!("Прошлая сессия: {n} {}", util::plural(n as i64, "программа", "программы", "программ")), sub: "щёлкните, чтобы выбрать и открыть".into(), ..Default::default() },
+                    8.0,
+                    IslandAct::Pocket(2),
+                );
+            }
+        }
         // Горячая клавиша «Спросить Claude»; занята другой программой — просто без неё.
         let hk = app.cfg().hotkey;
         match parse_hotkey(&hk) {
@@ -1397,6 +2359,12 @@ fn main() {
                 }
             }
             None => conf::log_error(&format!("не понял горячую клавишу «{hk}»")),
+        }
+        let hk = app.cfg().todo_hotkey;
+        if let Some((mods, vk)) = parse_hotkey(&hk) {
+            if RegisterHotKey(Some(hwnd), HOTKEY_TODO, mods, vk).is_err() {
+                conf::log_error(&format!("горячая клавиша {hk} занята другой программой"));
+            }
         }
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == "--open") {
