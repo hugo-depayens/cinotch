@@ -41,6 +41,13 @@ pub struct Run {
     pub started: i64,
     pub updated: i64,
     pub url: String,
+    /// Прогон даже не начался: GitHub не смог прочитать файл workflow (startup_failure).
+    pub startup: bool,
+}
+
+/// Сбой запуска, после которого в репозитории уже что-то запускалось, — устарел и статус не портит.
+fn stale_startup(r: &Run, runs: &[Run]) -> bool {
+    r.startup && runs.iter().any(|o| o.repo == r.repo && o.id != r.id && o.created > r.created)
 }
 
 #[derive(Clone, Debug)]
@@ -147,7 +154,7 @@ pub fn overall(runs: &[Run]) -> RunState {
     let mut seen = HashSet::new();
     let mut latest = Vec::new();
     for r in runs {
-        if r.state == RunState::Skipped {
+        if r.state == RunState::Skipped || stale_startup(r, runs) {
             continue;
         }
         if seen.insert((r.repo.as_str(), r.workflow.as_str())) {
@@ -167,7 +174,7 @@ pub fn overall(runs: &[Run]) -> RunState {
 
 /// Что показать в свёрнутой чёлке: идущий прогон, иначе последний.
 pub fn headline(runs: &[Run]) -> Option<&Run> {
-    runs.iter().find(|r| r.state.active()).or_else(|| runs.iter().find(|r| r.state != RunState::Skipped)).or(runs.first())
+    runs.iter().find(|r| r.state.active()).or_else(|| runs.iter().find(|r| r.state != RunState::Skipped && !stale_startup(r, runs))).or(runs.first())
 }
 
 pub fn spawn(shared: Arc<Shared>, hwnd: isize) -> Sender<Cmd> {
@@ -766,7 +773,11 @@ fn parse_runs(v: &Value, repo: &str) -> Vec<Run> {
             let state = state_of(r);
             let created = iso(&r["created_at"]);
             let started = iso(&r["run_started_at"]);
-            let name = s(&r["name"]);
+            let startup = r["conclusion"] == "startup_failure";
+            let mut name = s(&r["name"]);
+            if name.is_empty() {
+                name = if startup { "Ошибка в файле workflow".into() } else { "Workflow".into() };
+            }
             // У прогонов по workflow_run заголовок равен имени — берём сообщение коммита.
             let mut title = first_line(&s(&r["display_title"]));
             if title.is_empty() || title == name {
@@ -785,6 +796,7 @@ fn parse_runs(v: &Value, repo: &str) -> Vec<Run> {
                 started: if started > 0 { started } else { created },
                 updated: iso(&r["updated_at"]),
                 url: s(&r["html_url"]),
+                startup,
             }
         })
         .collect()
@@ -805,4 +817,24 @@ fn parse_commits(v: &Value, repo: &str) -> Vec<Commit> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(id: u64, wf: &str, state: RunState, created: i64, startup: bool) -> Run {
+        Run { id, workflow_id: id, repo: "api".into(), workflow: wf.into(), number: id, branch: "main".into(), title: String::new(), state, created, started: created, updated: created, url: String::new(), startup }
+    }
+
+    #[test]
+    fn old_startup_failure_does_not_turn_red() {
+        // Новые сверху: CI прошёл уже после сбоя запуска битого workflow.
+        let runs = vec![run(3, "CI", RunState::Success, 300, false), run(2, "Ошибка в файле workflow", RunState::Failure, 200, true)];
+        assert_eq!(overall(&runs), RunState::Success);
+        assert_eq!(headline(&runs).map(|r| r.id), Some(3));
+        // А если после сбоя ничего не запускалось — это свежая проблема, красим.
+        let runs = vec![run(2, "Ошибка в файле workflow", RunState::Failure, 300, true), run(1, "CI", RunState::Success, 200, false)];
+        assert_eq!(overall(&runs), RunState::Failure);
+    }
 }

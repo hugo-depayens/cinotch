@@ -31,6 +31,7 @@ fn run(id: u64, wf: &str, n: u64, state: RunState, ago: i64, took: i64, title: &
         started: t - ago,
         updated: t - ago + took,
         url: String::new(),
+        startup: false,
     }
 }
 
