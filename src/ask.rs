@@ -50,6 +50,54 @@ pub fn new(hwnd: isize) -> Arc<AskShared> {
     Arc::new(AskShared { st: Mutex::new(Ask { follow: true, ..Default::default() }), proc_: Mutex::new(None), hwnd })
 }
 
+/// Рабочий стол, документы и загрузки (с учётом OneDrive — по настоящим путям Windows).
+fn places() -> Vec<(&'static str, std::path::PathBuf)> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads};
+    [("Рабочий стол", &FOLDERID_Desktop), ("Документы", &FOLDERID_Documents), ("Загрузки", &FOLDERID_Downloads)]
+        .into_iter()
+        .filter_map(|(n, id)| crate::install::known(id).filter(|p| p.is_dir()).map(|p| (n, p)))
+        .collect()
+}
+
+/// Плашка действия Claude одной строкой: «Папка: ~\Desktop\Проект».
+fn tool_line(name: &str, input: &Value) -> String {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let short = |p: &str| -> String {
+        let p = p.replace('/', "\\");
+        if !home.is_empty() && p.to_lowercase().starts_with(&home.to_lowercase()) {
+            format!("~{}", &p[home.len()..])
+        } else {
+            p
+        }
+    };
+    let path = input["file_path"].as_str().or(input["path"].as_str()).unwrap_or("");
+    match name {
+        "Write" => format!("Файл: {}", short(path)),
+        "Edit" | "MultiEdit" => format!("Правка: {}", short(path)),
+        "Read" => format!("Прочитал: {}", short(path)),
+        "Glob" | "Grep" => format!("Поиск: {}", input["pattern"].as_str().unwrap_or("")),
+        "Bash" => {
+            let c = input["command"].as_str().unwrap_or("").trim();
+            match c.strip_prefix("mkdir -p ").or(c.strip_prefix("mkdir ")) {
+                Some(dir) => format!("Папка: {}", short(dir.trim().trim_matches(|ch| ch == '"' || ch == '\''))),
+                None => format!("Команда: {}", crate::util::first_line(c)),
+            }
+        }
+        "WebSearch" | "WebFetch" => format!("Интернет: {}", input["query"].as_str().or(input["url"].as_str()).unwrap_or("")),
+        "TodoWrite" => "План шагов".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Добавить плашку действия в ответ отдельной строкой.
+fn push_tool(answer: &mut String, ok: bool, text: &str) {
+    if !answer.is_empty() && !answer.ends_with('\n') {
+        answer.push('\n');
+    }
+    let text: String = text.chars().filter(|c| *c != crate::md::TOOL_CLOSE && *c != '\n').take(160).collect();
+    answer.push_str(&format!("{}{}|{}{}\n", crate::md::TOOL_OPEN, if ok { "ok" } else { "err" }, text, crate::md::TOOL_CLOSE));
+}
+
 fn notify(hwnd: isize) {
     unsafe {
         let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_ASK, WPARAM(0), LPARAM(0));
@@ -108,6 +156,27 @@ impl AskShared {
         let dir = crate::conf::dir().join("ask");
         let _ = std::fs::create_dir_all(&dir);
         let mut cmd = sys::claude_command(&dir);
+        // Доступ: читать и создавать файлы и папки на рабочем столе, в документах и загрузках.
+        // Правки файлов принимаются сами (acceptEdits), из команд разрешён только mkdir — удалять и запускать нечего.
+        let places = places();
+        let mut prompt = String::from(
+            "Ты отвечаешь в маленькой панели CiNotch под камерой ноутбука с Windows. Отвечай коротко и по делу, на языке вопроса. \
+             Можно Markdown: **жирный**, `код`, списки, блоки кода. ",
+        );
+        if !places.is_empty() {
+            prompt.push_str("Тебе открыты папки: ");
+            prompt.push_str(&places.iter().map(|(n, p)| format!("{n} — {}", p.display())).collect::<Vec<_>>().join("; "));
+            prompt.push_str(
+                ". В них можно создавать папки (mkdir -p) и файлы (Write) и править файлы. Ничего не удаляй и не запускай. \
+                 Когда просят «на рабочем столе» — это первая папка. После действия коротко скажи, что сделал, с полным путём.",
+            );
+            cmd.arg("--add-dir");
+            for (_, p) in &places {
+                cmd.arg(p);
+            }
+            cmd.args(["--permission-mode", "acceptEdits", "--allowedTools", "Bash(mkdir:*)", "Bash(mkdir -p:*)"]);
+        }
+        cmd.args(["--append-system-prompt", &prompt]);
         cmd.args([
             "-p",
             "--input-format",
@@ -158,6 +227,14 @@ impl AskShared {
             match v["type"].as_str().unwrap_or("") {
                 "stream_event" => {
                     let ev = &v["event"];
+                    // Новый текстовый кусок после действия — с новой строки.
+                    if ev["type"] == "content_block_start" && ev["content_block"]["type"] == "text" {
+                        let mut s = self.st.lock().unwrap();
+                        if !s.answer.is_empty() && !s.answer.ends_with("\n\n") {
+                            let nl = if s.answer.ends_with('\n') { "\n" } else { "\n\n" };
+                            s.answer.push_str(nl);
+                        }
+                    }
                     if ev["type"] == "content_block_delta" {
                         if let Some(t) = ev["delta"]["text"].as_str() {
                             self.st.lock().unwrap().answer.push_str(t);
@@ -172,6 +249,30 @@ impl AskShared {
                     if s.answer.is_empty() && !full.is_empty() {
                         s.answer = full;
                         post = true;
+                    }
+                    // Действия Claude (папка, файл, поиск) — плашками в ответе.
+                    for c in v["message"]["content"].as_array().into_iter().flatten() {
+                        if c["type"] == "tool_use" {
+                            let line = tool_line(c["name"].as_str().unwrap_or(""), &c["input"]);
+                            push_tool(&mut s.answer, true, &line);
+                            post = true;
+                        }
+                    }
+                }
+                "user" => {
+                    // Отказ или ошибка действия — красной плашкой.
+                    for c in v["message"]["content"].as_array().into_iter().flatten() {
+                        if c["type"] == "tool_result" && c["is_error"].as_bool().unwrap_or(false) {
+                            let text = match &c["content"] {
+                                Value::String(t) => t.clone(),
+                                Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join(" "),
+                                _ => String::new(),
+                            };
+                            let short = crate::util::first_line(&text);
+                            let mut s = self.st.lock().unwrap();
+                            push_tool(&mut s.answer, false, if short.is_empty() { "не вышло" } else { &short });
+                            post = true;
+                        }
                     }
                 }
                 "rate_limit_event" => limits(&v["rate_limit_info"]),

@@ -69,12 +69,30 @@ pub enum Font {
     IconL,
     IconXL,
     BoldC,
-    /// Обычный текст с переносом строк (ответы Claude).
-    Wrap,
+    /// Название трека.
+    Head,
 }
 
 fn v2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
+}
+
+struct MdItem {
+    kind: crate::md::Kind,
+    layout: Option<IDWriteTextLayout>,
+    text: String,
+    x: f32,
+    y: f32,
+    h: f32,
+    /// Подложки под кодом внутри строки (относительно блока).
+    bgs: Vec<Rect>,
+}
+
+struct MdCache {
+    key: u64,
+    w: f32,
+    items: Vec<MdItem>,
+    h: f32,
 }
 
 pub struct Gfx {
@@ -95,6 +113,14 @@ pub struct Gfx {
     /// Общая прозрачность для плавного появления содержимого.
     pub fade: f32,
     bitmaps: HashMap<String, Option<(ID2D1Bitmap, ID2D1BitmapBrush)>>,
+    dash: ID2D1StrokeStyle,
+    /// Разметка ответов Claude: шрифты (текст, h1, h2, моноширинный), кисти для кода и ссылок, кэш раскладки.
+    md_fmt: Vec<IDWriteTextFormat>,
+    mono: String,
+    md_brush: Option<(ID2D1SolidColorBrush, ID2D1SolidColorBrush)>,
+    md: Option<MdCache>,
+    /// Размытая обложка: та же картинка, сжатая до 5×5 и растянутая обратно.
+    blurs: HashMap<String, Option<ID2D1BitmapBrush>>,
     /// Обложки: картинка и её средний цвет (для подсветки).
     arts: HashMap<String, Option<(ID2D1Bitmap, ID2D1BitmapBrush, Col)>>,
 }
@@ -124,8 +150,12 @@ fn text_format(dw: &IDWriteFactory, fam: &str, size: f32, weight: DWRITE_FONT_WE
 }
 
 fn wrap_format(dw: &IDWriteFactory, fam: &str, size: f32) -> Result<IDWriteTextFormat> {
+    wrap_weight(dw, fam, size, DWRITE_FONT_WEIGHT_REGULAR)
+}
+
+fn wrap_weight(dw: &IDWriteFactory, fam: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
     unsafe {
-        let f = dw.CreateTextFormat(&HSTRING::from(fam), None::<&IDWriteFontCollection>, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ru-ru"))?;
+        let f = dw.CreateTextFormat(&HSTRING::from(fam), None::<&IDWriteFontCollection>, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ru-ru"))?;
         f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
         f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
         Ok(f)
@@ -186,8 +216,27 @@ impl Gfx {
                 text_format(&dw, icons, 15.0, DWRITE_FONT_WEIGHT_REGULAR, c)?, // IconL
                 text_format(&dw, icons, 20.0, DWRITE_FONT_WEIGHT_REGULAR, c)?, // IconXL
                 text_format(&dw, fam, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, c)?, // BoldC
-                wrap_format(&dw, fam, 13.0)?,                                  // Wrap
+                text_format(&dw, fam, 17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l)?, // Head
             ];
+            let mono = if has_family(&dw, "Cascadia Mono") { "Cascadia Mono" } else { "Consolas" }.to_string();
+            let md_fmt = vec![
+                wrap_format(&dw, fam, 13.0)?,
+                wrap_weight(&dw, fam, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+                wrap_weight(&dw, fam, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+                wrap_format(&dw, &mono, 12.0)?,
+            ];
+            let dash = d2d.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                    dashOffset: 0.0,
+                },
+                Some(&[3.0, 3.0]),
+            )?;
             let memdc = CreateCompatibleDC(None);
             Ok(Gfx {
                 d2d,
@@ -207,6 +256,12 @@ impl Gfx {
                 fade: 1.0,
                 bitmaps: HashMap::new(),
                 arts: HashMap::new(),
+                dash,
+                md_fmt,
+                mono,
+                md_brush: None,
+                md: None,
+                blurs: HashMap::new(),
             })
         }
     }
@@ -268,6 +323,9 @@ impl Gfx {
                 self.brush = brush;
                 self.bitmaps.clear();
                 self.arts.clear();
+                self.blurs.clear();
+                self.md_brush = None;
+                self.md = None;
             }
         }
         r
@@ -413,26 +471,279 @@ impl Gfx {
         }
     }
 
+    /// Сдвиг всего, что рисуется дальше (выезд содержимого при раскрытии, «кармашек» под курсором).
+    pub fn translate(&self, dx: f32, dy: f32) {
+        unsafe { self.rt.SetTransform(&Matrix3x2::translation(dx, dy)) }
+    }
+
+    pub fn untranslate(&self) {
+        unsafe { self.rt.SetTransform(&Matrix3x2::identity()) }
+    }
+
+    fn vgrad(&self, y0: f32, c0: Col, y1: f32, c1: Col) -> Option<ID2D1LinearGradientBrush> {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: c0.0, g: c0.1, b: c0.2, a: c0.3 } },
+                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: c1.0, g: c1.1, b: c1.2, a: c1.3 } },
+            ];
+            let coll = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, y0), endPoint: v2(0.0, y1) };
+            let b = self.rt.CreateLinearGradientBrush(&props, None, &coll).ok()?;
+            b.SetOpacity(self.fade);
+            Some(b)
+        }
+    }
+
+    /// Мягкое пятно света (радиальный градиент) — подсветка под курсором.
+    pub fn spot(&self, cx: f32, cy: f32, r: f32, c: Col) {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 } },
+                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: 0.0 } },
+            ];
+            let Ok(coll) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: v2(cx, cy), gradientOriginOffset: v2(0.0, 0.0), radiusX: r, radiusY: r };
+            if let Ok(b) = self.rt.CreateRadialGradientBrush(&props, None, &coll) {
+                b.SetOpacity(self.fade);
+                self.rt.FillEllipse(&D2D1_ELLIPSE { point: v2(cx, cy), radiusX: r, radiusY: r }, &b);
+            }
+        }
+    }
+
+    /// Вертикальный градиент по фигуре.
+    pub fn grad_geo(&self, geo: &ID2D1PathGeometry, y0: f32, c0: Col, y1: f32, c1: Col) {
+        if let Some(b) = self.vgrad(y0, c0, y1, c1) {
+            unsafe { self.rt.FillGeometry(geo, &b, None::<&ID2D1Brush>) }
+        }
+    }
+
+    /// Вертикальный градиент в скруглённом прямоугольнике.
+    pub fn grad_rrect(&self, r: Rect, rad: f32, c0: Col, c1: Col) {
+        if let Some(b) = self.vgrad(r.y, c0, r.y + r.h, c1) {
+            unsafe { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: rad, radiusY: rad }, &b) }
+        }
+    }
+
+    pub fn rrect_stroke(&self, r: Rect, rad: f32, c: Col, w: f32, dashed: bool) {
+        self.color(c);
+        let style = if dashed { &self.dash } else { &self.round };
+        unsafe { self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: rad, radiusY: rad }, &self.brush, w, style) }
+    }
+
+    /// Внутренняя тень: тёмные кольца от края внутрь — углубление, «кармашек» в экране.
+    pub fn inset_shadow(&self, r: Rect, rad: f32, depth: f32, a: f32) {
+        let n = (depth / 1.5).ceil().max(1.0) as i32;
+        for i in 0..n {
+            let k = i as f32 / n as f32;
+            let d = 0.75 + i as f32 * 1.5;
+            let rr = Rect::new(r.x + d, r.y + d, r.w - 2.0 * d, r.h - 2.0 * d);
+            if rr.w <= 0.0 || rr.h <= 0.0 {
+                break;
+            }
+            self.rrect_stroke(rr, (rad - d).max(1.0), rgb(0x000000, a * (1.0 - k) * (1.0 - k)), 1.6, false);
+        }
+    }
+
+    /// Размытая обложка по фигуре: картинка 5×5, растянутая с плавной интерполяцией.
+    pub fn art_blur(&mut self, key: &str, bytes: Option<&Arc<Vec<u8>>>, geo: &ID2D1PathGeometry, r: Rect, a: f32) -> bool {
+        if !self.blurs.contains_key(key) {
+            let Some(b) = bytes else { return false };
+            if self.blurs.len() > 6 {
+                self.blurs.clear();
+            }
+            let v = self.tiny(b, 5).ok();
+            self.blurs.insert(key.to_string(), v);
+        }
+        let Some(Some(brush)) = self.blurs.get(key) else { return false };
+        unsafe {
+            let m = Matrix3x2::scale(r.w / 5.0, r.h / 5.0) * Matrix3x2::translation(r.x, r.y);
+            brush.SetTransform(&m);
+            brush.SetOpacity(a * self.fade);
+            self.rt.FillGeometry(geo, brush, None::<&ID2D1Brush>);
+        }
+        true
+    }
+
+    fn tiny(&self, bytes: &[u8], n: u32) -> Result<ID2D1BitmapBrush> {
+        unsafe {
+            let stream = self.wic.CreateStream()?;
+            stream.InitializeFromMemory(bytes)?;
+            let dec = self.wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+            let frame = dec.GetFrame(0)?;
+            let conv = self.wic.CreateFormatConverter()?;
+            conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None::<&IWICPalette>, 0.0, WICBitmapPaletteTypeMedianCut)?;
+            let sc = self.wic.CreateBitmapScaler()?;
+            sc.Initialize(&conv, n, n, WICBitmapInterpolationModeFant)?;
+            let bmp = self.rt.CreateBitmapFromWicBitmap(&sc, None)?;
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+            self.rt.CreateBitmapBrush(&bmp, Some(&props), None)
+        }
+    }
+
+    /// Раскладка ответа Claude под ширину `w`; возвращает полную высоту. Кэшируется: пересчёт только при новом тексте.
+    pub fn md_layout(&mut self, text: &str, w: f32) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hs);
+        let key = hs.finish();
+        if let Some(c) = &self.md {
+            if c.key == key && (c.w - w).abs() < 0.5 {
+                return c.h;
+            }
+        }
+        if self.md_brush.is_none() {
+            unsafe {
+                let mk = |c: Col| self.rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: 1.0 }, None).ok();
+                if let (Some(a), Some(b)) = (mk(rgb(0xffa657, 1.0)), mk(rgb(0x79c0ff, 1.0))) {
+                    self.md_brush = Some((a, b));
+                }
+            }
+        }
+        let blocks = crate::md::parse(text);
+        let mut items: Vec<MdItem> = Vec::new();
+        let mut y = 0.0f32;
+        let mut prev: Option<crate::md::Kind> = None;
+        for b in blocks {
+            use crate::md::Kind as K;
+            let gap = match (&prev, &b.kind) {
+                (None, _) => 0.0,
+                (_, K::Head(_)) => 14.0,
+                (Some(K::Bullet(..)), K::Bullet(..)) => 4.0,
+                (Some(K::Tool(_)), K::Tool(_)) => 5.0,
+                _ => 9.0,
+            };
+            y += gap;
+            let (fmt, x, pad) = match &b.kind {
+                K::Head(1) | K::Head(2) => (1, 0.0, 0.0),
+                K::Head(_) => (2, 0.0, 0.0),
+                K::Bullet(lvl, _) => (0, 16.0 + *lvl as f32 * 14.0, 0.0),
+                K::Quote => (0, 12.0, 0.0),
+                K::Code | K::Table => (3, 10.0, 8.0),
+                _ => (0, 0.0, 0.0),
+            };
+            let mut it = MdItem { kind: b.kind.clone(), layout: None, text: b.text.clone(), x, y, h: 0.0, bgs: Vec::new() };
+            match &b.kind {
+                K::Tool(_) => it.h = 24.0,
+                K::Rule => it.h = 1.0,
+                _ => {
+                    let lw = (w - x - if pad > 0.0 { 10.0 } else { 0.0 }).max(20.0);
+                    let Ok(layout) = (unsafe { self.dw.CreateTextLayout(&wide(&b.text), &self.md_fmt[fmt], lw, 100_000.0) }) else { continue };
+                    unsafe {
+                        let size = [13.0, 16.0, 14.0, 12.0][fmt];
+                        let _ = layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * 1.42, size * 1.1);
+                        let mono = HSTRING::from(self.mono.as_str());
+                        for sp in &b.spans {
+                            let r = DWRITE_TEXT_RANGE { startPosition: sp.start, length: sp.len };
+                            match sp.style {
+                                crate::md::Style::Bold => {
+                                    let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, r);
+                                }
+                                crate::md::Style::Italic => {
+                                    let _ = layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, r);
+                                }
+                                crate::md::Style::Code => {
+                                    let _ = layout.SetFontFamilyName(&mono, r);
+                                    let _ = layout.SetFontSize(12.0, r);
+                                    if let Some((code, _)) = &self.md_brush {
+                                        let _ = layout.SetDrawingEffect(code, r);
+                                    }
+                                }
+                                crate::md::Style::Link => {
+                                    let _ = layout.SetUnderline(true, r);
+                                    if let Some((_, link)) = &self.md_brush {
+                                        let _ = layout.SetDrawingEffect(link, r);
+                                    }
+                                }
+                            }
+                        }
+                        let mut m = DWRITE_TEXT_METRICS::default();
+                        let _ = layout.GetMetrics(&mut m);
+                        it.h = m.height + 2.0 * pad;
+                        // Подложки под `кодом` внутри текста.
+                        for sp in b.spans.iter().filter(|s| s.style == crate::md::Style::Code) {
+                            let mut buf = [DWRITE_HIT_TEST_METRICS::default(); 8];
+                            let mut n = 0u32;
+                            if layout.HitTestTextRange(sp.start, sp.len, 0.0, 0.0, Some(&mut buf), &mut n).is_ok() {
+                                for h in &buf[..(n as usize).min(8)] {
+                                    it.bgs.push(Rect::new(h.left - 3.0, h.top + 1.0, h.width + 6.0, h.height - 1.0));
+                                }
+                            }
+                        }
+                    }
+                    it.layout = Some(layout);
+                }
+            }
+            y += it.h;
+            prev = Some(b.kind);
+            items.push(it);
+        }
+        self.md = Some(MdCache { key, w, items, h: y });
+        y
+    }
+
+    /// Нарисовать разложенный ответ в `r`, прокрученный на `scroll`.
+    pub fn md_draw(&self, r: Rect, scroll: f32) {
+        use crate::md::Kind as K;
+        let Some(c) = &self.md else { return };
+        if let Some((a, b)) = &self.md_brush {
+            unsafe {
+                a.SetOpacity(self.fade);
+                b.SetOpacity(self.fade);
+            }
+        }
+        self.clip(r);
+        for it in &c.items {
+            let y = r.y + it.y - scroll;
+            if y + it.h < r.y - 2.0 || y > r.y + r.h + 2.0 {
+                continue;
+            }
+            let x = r.x + it.x;
+            match &it.kind {
+                K::Rule => self.line(r.x, y, r.x + r.w, y, rgb(0xffffff, 0.12), 1.0),
+                K::Tool(ok) => {
+                    let col = if *ok { 0x3fb950 } else { 0xff7b72 };
+                    let tw = (self.measure(&it.text, Font::Small) + 34.0).min(r.w);
+                    let chip = Rect::new(r.x, y, tw, 22.0);
+                    self.rrect(chip, 11.0, rgb(col, 0.13));
+                    self.text(if *ok { "\u{E73E}" } else { "\u{E711}" }, Font::Icon, Rect::new(chip.x + 4.0, y, 20.0, 22.0), rgb(col, 1.0));
+                    self.text(&it.text, Font::Small, Rect::new(chip.x + 24.0, y + 1.0, tw - 30.0, 20.0), rgb(0xe6edf3, 0.95));
+                }
+                _ => {
+                    let Some(layout) = &it.layout else { continue };
+                    let (pad, col) = match &it.kind {
+                        K::Code | K::Table => {
+                            self.rrect(Rect::new(r.x, y, r.w, it.h), 8.0, rgb(0xffffff, if it.kind == K::Code { 0.06 } else { 0.035 }));
+                            (8.0, rgb(0xe6edf3, 0.95))
+                        }
+                        K::Head(_) => (0.0, rgb(0xffffff, 1.0)),
+                        K::Quote => {
+                            self.rrect(Rect::new(r.x + 2.0, y + 2.0, 3.0, it.h - 4.0), 1.5, rgb(0xd97757, 0.7));
+                            (0.0, rgb(0xc9d1d9, 0.85))
+                        }
+                        K::Bullet(_, marker) => {
+                            let mw = if marker == "•" { 10.0 } else { 18.0 };
+                            self.text(marker, Font::Body, Rect::new(x - mw - 4.0, y - 1.0, mw + 2.0, 20.0), rgb(0xd97757, 0.95));
+                            (0.0, rgb(0xf0f3f6, 0.92))
+                        }
+                        _ => (0.0, rgb(0xf0f3f6, 0.92)),
+                    };
+                    for bg in &it.bgs {
+                        self.rrect(Rect::new(x + pad + bg.x, y + pad + bg.y, bg.w, bg.h), 4.0, rgb(0xffffff, 0.08));
+                    }
+                    self.color(col);
+                    unsafe { self.rt.DrawTextLayout(v2(x + if pad > 0.0 { pad + 2.0 } else { 0.0 }, y + pad), layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE) }
+                }
+            }
+        }
+        self.unclip();
+    }
+
     pub fn text(&self, s: &str, f: Font, r: Rect, c: Col) {
         if s.is_empty() || r.w <= 0.0 {
             return;
         }
         self.color(c);
         unsafe { self.rt.DrawText(&wide(s), self.font(f), &r.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) }
-    }
-
-    /// Текст с переносом в прямоугольнике, сдвинутый на `scroll`; возвращает полную высоту текста.
-    pub fn text_wrap(&self, s: &str, r: Rect, scroll: f32, c: Col) -> f32 {
-        unsafe {
-            let Ok(layout) = self.dw.CreateTextLayout(&wide(s), self.font(Font::Wrap), r.w, 100_000.0) else { return 0.0 };
-            let mut m = DWRITE_TEXT_METRICS::default();
-            let _ = layout.GetMetrics(&mut m);
-            self.color(c);
-            self.clip(r);
-            self.rt.DrawTextLayout(v2(r.x, r.y - scroll), &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-            self.unclip();
-            m.height
-        }
     }
 
     pub fn measure(&self, s: &str, f: Font) -> f32 {

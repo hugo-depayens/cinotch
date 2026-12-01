@@ -44,6 +44,14 @@ impl Http {
     }
 
     pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Resp, String> {
+        self.request("GET", url, headers, &[])
+    }
+
+    pub fn post(&self, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Resp, String> {
+        self.request("POST", url, headers, body)
+    }
+
+    fn request(&self, method: &str, url: &str, headers: &[(&str, &str)], data: &[u8]) -> Result<Resp, String> {
         let rest = url.strip_prefix("https://").ok_or("нужен https")?;
         let (host, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
@@ -58,7 +66,8 @@ impl Http {
             }
             let _conn = Handle(conn);
             let path_w = wide_z(path);
-            let req = WinHttpOpenRequest(conn, w!("GET"), PCWSTR(path_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
+            let method_w = wide_z(method);
+            let req = WinHttpOpenRequest(conn, PCWSTR(method_w.as_ptr()), PCWSTR(path_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
             if req.is_null() {
                 return Err("нет связи".into());
             }
@@ -70,7 +79,8 @@ impl Http {
             if !hdr.is_empty() {
                 WinHttpAddRequestHeaders(req, &wide(&hdr), WINHTTP_ADDREQ_FLAG_ADD).map_err(net)?;
             }
-            WinHttpSendRequest(req, None, None, 0, 0, 0).map_err(net)?;
+            let (ptr, n) = if data.is_empty() { (None, 0) } else { (Some(data.as_ptr() as *const c_void), data.len() as u32) };
+            WinHttpSendRequest(req, None, ptr, n, n, 0).map_err(net)?;
             WinHttpReceiveResponse(req, std::ptr::null_mut()).map_err(net)?;
 
             let mut status: u32 = 0;

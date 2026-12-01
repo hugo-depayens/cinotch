@@ -2,14 +2,17 @@
 #![windows_subsystem = "windows"]
 
 mod conf;
+mod drop;
 mod gfx;
 mod gh;
 mod http;
 mod ask;
 mod install;
+mod md;
 mod media;
 mod snapshot;
 mod sys;
+mod tg;
 mod ui;
 mod util;
 
@@ -19,7 +22,7 @@ use gh::{Cmd, Shared, Snapshot, EV_RUN_DONE, EV_RUN_START, WM_APP_DATA};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use ui::{Act, Hit, Mode, View, LEFTS, PAGES, POLLS, RIGHTS};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -39,6 +42,8 @@ const WM_APP_SHOW: u32 = 0x8000 + 2;
 const CLASS: PCWSTR = w!("CiNotchWindow");
 const WM_APP_MEDIA_MSG: u32 = media::WM_APP_MEDIA;
 const WM_APP_ASK_MSG: u32 = ask::WM_APP_ASK;
+/// Кадр анимации: шлёт поток, который ждёт обновления экрана (DwmFlush) — движение в такт монитору.
+const WM_APP_FRAME: u32 = 0x8000 + 8;
 const HOTKEY_ASK: i32 = 1;
 const HOTKEY_ESC: i32 = 2;
 
@@ -213,6 +218,57 @@ struct App {
     fs_hits: u32,
     /// Панель раскрылась сама по событию CI — тогда Esc не перехватываем (вы, может, печатаете в другом окне).
     peek_auto: bool,
+    /// Прокрутка ответа Claude, которая плавно догоняет цель.
+    ask_scroll: f32,
+    ask_tgt: f32,
+    frames: Arc<Frames>,
+    frame_thread: std::thread::Thread,
+    frames_on: bool,
+    /// Перетаскивание файла: что несут, «кармашек», его сдвиг за курсором и вытягивание вниз.
+    dnd: Arc<Mutex<drop::DragState>>,
+    pocket: Option<ui::DropView>,
+    pocket_until: Option<Instant>,
+    pull: f32,
+    pull_vel: f32,
+    pull_target: f32,
+    reach: f32,
+    reach_target: f32,
+    cursor: (f32, f32),
+}
+
+/// Поток кадров: пока идёт анимация, раз за обновление экрана просит окно нарисовать следующий кадр.
+struct Frames {
+    on: AtomicBool,
+    pending: AtomicBool,
+}
+
+fn spawn_frames(hwnd: isize) -> (Arc<Frames>, std::thread::Thread) {
+    let f = Arc::new(Frames { on: AtomicBool::new(false), pending: AtomicBool::new(false) });
+    let f2 = f.clone();
+    let t = std::thread::spawn(move || loop {
+        if !f2.on.load(Ordering::Acquire) {
+            std::thread::park();
+            continue;
+        }
+        if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        if f2.on.load(Ordering::Acquire) && !f2.pending.swap(true, Ordering::AcqRel) {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_FRAME, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+    (f, t.thread().clone())
+}
+
+/// «отчёт.pdf и ещё 2».
+fn summary(files: &[std::path::PathBuf]) -> String {
+    let first = files.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    match files.len() {
+        0 | 1 => first,
+        n => format!("{first} и ещё {}", n - 1),
+    }
 }
 
 unsafe extern "system" fn mon_cb(h: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
@@ -301,10 +357,21 @@ impl App {
             return;
         }
         let cfg = self.cfg();
-        let eh = ui::panel_h(self.mode);
-        let (wd, hd) = ui::size(self.x.max(0.0), ui::has_sides(&cfg), eh);
+        let drop_mode = self.mode == Mode::Drop;
+        let ew = ui::panel_w(self.mode);
+        let eh = if drop_mode { ui::DH + self.reach } else { ui::panel_h(self.mode) };
+        let (wd, hd) = ui::size(self.x.max(0.0), ui::has_sides(&cfg), ew, eh);
+        // «Кармашку» нужен запас по бокам (он съезжает за курсором) и снизу (ореол, ловящий курсор).
+        let margin = if drop_mode { ui::PULL } else { 0.0 };
+        let (wd, hd) = (wd + 2.0 * margin, hd + if drop_mode { 44.0 } else { 0.0 });
         let s = self.scale;
         let (wp, hp) = ((wd * s).ceil() as i32 + 1, (hd * s).ceil() as i32 + 1);
+        let dx = margin + self.pull;
+        let pocket = self.pocket.clone().map(|mut p| {
+            p.cx = wd / 2.0 + self.cursor.0 - dx;
+            p.cy = self.cursor.1;
+            p
+        });
         let view = View {
             x: self.x,
             page: self.page,
@@ -321,6 +388,10 @@ impl App {
             focus: self.focus,
             hotkey: hotkey_label(&cfg.hotkey),
             ask_max: std::cell::Cell::new(0.0),
+            ask_scroll: self.ask_scroll,
+            ew,
+            dx,
+            drop: pocket,
         };
         if let Err(e) = self.g.ensure_dib(wp, hp).and_then(|_| self.g.begin(wp, hp)) {
             log(&format!("begin {wp}x{hp}: {e}"));
@@ -344,24 +415,45 @@ impl App {
     }
 
     fn animating(&self) -> bool {
-        self.x != self.target || self.vel != 0.0
+        self.x != self.target
+            || self.vel != 0.0
+            || self.pull != self.pull_target
+            || self.pull_vel != 0.0
+            || self.reach != self.reach_target
+            || (self.mode == Mode::Ask && self.ask_scroll != self.ask_tgt)
+            || self.pocket.as_ref().is_some_and(|p| p.stage == ui::DropStage::Hover)
     }
 
     fn schedule(&mut self) {
         let active = self.sh.snap.lock().unwrap().runs.iter().any(|r| r.state.active());
         let playing = self.cfg().left == "media" && self.media.lock().unwrap().playing;
+        // Анимация идёт по кадрам экрана (поток Frames); таймер в это время — только страховка.
+        let anim = !self.hidden && self.animating();
+        if anim != self.frames_on {
+            self.frames_on = anim;
+            self.frames.on.store(anim, Ordering::Release);
+            if anim {
+                self.frame_thread.unpark();
+            }
+        }
+        let sending = self.pocket.as_ref().is_some_and(|p| p.stage == ui::DropStage::Sending);
         let ms = if self.hidden {
             1000
-        } else if self.animating() {
-            15
+        } else if anim {
+            250
         } else if self.hover_since.is_some() || self.leave_at.is_some() {
             30
-        } else if active || (self.mode == Mode::Ask && self.ask.st.lock().unwrap().running) {
+        } else if active || sending || (self.mode == Mode::Ask && self.ask.st.lock().unwrap().running) {
             40
         } else if self.mode == Mode::Ask && self.focus {
             250
-        } else if playing || self.drag.is_some() {
-            66
+        } else if self.drag.is_some() || (playing && self.target > 0.5 && self.mode == Mode::Media) {
+            50
+        } else if playing {
+            // Свёрнута: в ушке пляшет эквалайзер, ему хватает 10 кадров в секунду.
+            100
+        } else if self.pocket_until.is_some() {
+            100
         } else if self.peek_until.is_some() {
             100
         } else {
@@ -383,6 +475,8 @@ impl App {
         self.target = 0.0;
         self.settings = false;
         self.peek_auto = false;
+        self.pull_target = 0.0;
+        self.reach_target = 0.0;
         if self.mode == Mode::Ask {
             self.set_focusable(false);
         }
@@ -456,7 +550,7 @@ impl App {
             0x03 => {
                 let a = self.ask.st.lock().unwrap();
                 if !a.answer.is_empty() {
-                    copy_text(self.hwnd, &a.answer);
+                    copy_text(self.hwnd, &md::for_copy(&a.answer));
                 }
             }
             0x08 => {
@@ -546,7 +640,7 @@ impl App {
         if let Some(t) = self.leave_at {
             if now - t >= Duration::from_millis(350) {
                 self.leave_at = None;
-                if !self.inside && self.peek_until.is_none() && self.mode != Mode::Ask {
+                if !self.inside && self.peek_until.is_none() && self.mode != Mode::Ask && self.mode != Mode::Drop {
                     self.collapse();
                 }
             }
@@ -575,6 +669,41 @@ impl App {
         }
         if self.x == 0.0 && self.target == 0.0 {
             self.mode = Mode::Ci;
+            self.pocket = None;
+            self.pocket_until = None;
+        }
+        // «Кармашек» тянется за курсором: вбок пружиной, вниз — мягким доездом.
+        {
+            let (k, c) = (170.0f32, 2.0 * 170.0f32.sqrt() * 0.72);
+            for _ in 0..steps {
+                let a = k * (self.pull_target - self.pull) - c * self.pull_vel;
+                self.pull_vel += a * h;
+                self.pull += self.pull_vel * h;
+            }
+            if (self.pull_target - self.pull).abs() < 0.2 && self.pull_vel.abs() < 0.5 {
+                self.pull = self.pull_target;
+                self.pull_vel = 0.0;
+            }
+            self.reach += (self.reach_target - self.reach) * (1.0 - (-dt * 12.0).exp());
+            if (self.reach_target - self.reach).abs() < 0.2 {
+                self.reach = self.reach_target;
+            }
+        }
+        if let Some(t) = self.pocket_until {
+            if now >= t {
+                self.pocket_until = None;
+                self.collapse();
+            }
+        }
+        // Прокрутка ответа Claude плавно догоняет колесо и «низ», пока текст дописывается.
+        let tgt = {
+            let a = self.ask.st.lock().unwrap();
+            if a.follow { self.ask_max } else { a.scroll.min(self.ask_max) }
+        };
+        self.ask_tgt = tgt;
+        self.ask_scroll += (tgt - self.ask_scroll) * (1.0 - (-dt * 14.0).exp());
+        if (tgt - self.ask_scroll).abs() < 0.3 {
+            self.ask_scroll = tgt;
         }
         self.sys.want_gpu.store(self.target > 0.5 && self.mode == Mode::Sys, Ordering::Relaxed);
 
@@ -737,7 +866,7 @@ impl App {
             Act::AskStop => self.ask.stop(),
             Act::AskReset => self.ask.reset(),
             Act::AskCopy => {
-                let text = self.ask.st.lock().unwrap().answer.clone();
+                let text = md::for_copy(&self.ask.st.lock().unwrap().answer);
                 copy_text(self.hwnd, &text);
             }
             Act::Model(m) => self.edit(|c| c.ask_model = m),
@@ -776,6 +905,61 @@ impl App {
             self.wheel_quiet = Some(now + Duration::from_millis(300));
             self.render();
         }
+    }
+
+    /// Курсор с файлом: куда съехать «кармашку» и насколько вытянуться вниз.
+    fn follow_cursor(&mut self) {
+        let (px, py) = self.dnd.lock().unwrap().pt;
+        let center = self.mon.rect.left + (self.mon.rect.right - self.mon.rect.left) / 2;
+        let dx = (px - center) as f32 / self.scale;
+        let dy = (py - self.mon.rect.top) as f32 / self.scale;
+        self.cursor = (dx, dy);
+        self.pull_target = (dx * 0.45).clamp(-ui::PULL, ui::PULL);
+        self.reach_target = (dy - (ui::DH - 18.0)).clamp(0.0, 34.0);
+    }
+
+    fn on_drag(&mut self, what: usize) {
+        match what {
+            drop::DRAG_ENTER => {
+                let files = self.dnd.lock().unwrap().files.clone();
+                if self.mode == Mode::Ask {
+                    self.set_focusable(false);
+                }
+                self.pocket = Some(ui::DropView { names: summary(&files), stage: ui::DropStage::Hover, cx: 0.0, cy: 0.0 });
+                self.pocket_until = None;
+                self.mode = Mode::Drop;
+                self.settings = false;
+                self.target = 1.0;
+                self.peek_until = None;
+                self.hover_since = None;
+                self.peek_auto = true;
+                self.follow_cursor();
+            }
+            drop::DRAG_OVER => self.follow_cursor(),
+            drop::DRAG_LEAVE => {
+                if self.pocket.as_ref().is_some_and(|p| p.stage == ui::DropStage::Hover) {
+                    self.collapse();
+                }
+            }
+            drop::DRAG_DROP => {
+                let files: Vec<std::path::PathBuf> = self.dnd.lock().unwrap().files.iter().filter(|p| p.is_file()).cloned().collect();
+                self.pull_target = 0.0;
+                self.reach_target = 0.0;
+                if let Some(p) = self.pocket.as_mut() {
+                    if files.is_empty() {
+                        p.stage = ui::DropStage::Failed("Папки Telegram не принимает — только файлы".into());
+                        self.pocket_until = Some(Instant::now() + Duration::from_secs(3));
+                    } else {
+                        p.names = summary(&files);
+                        p.stage = ui::DropStage::Sending;
+                        tg::send(self.hwnd.0 as isize, files);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.render();
+        self.schedule();
     }
 
     fn hit_at(&self, p: Option<(f32, f32)>) -> Option<&Hit> {
@@ -823,6 +1007,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_TIMER => {
             app.tick();
+            LRESULT(0)
+        }
+        WM_APP_FRAME => {
+            app.frames.pending.store(false, Ordering::Release);
+            app.tick();
+            LRESULT(0)
+        }
+        drop::WM_APP_DRAG => {
+            app.on_drag(wp.0);
+            LRESULT(0)
+        }
+        tg::WM_APP_TG => {
+            let (stage, secs) = match wp.0 {
+                tg::TG_OPEN => (ui::DropStage::Pick, 2),
+                tg::TG_NONE => (ui::DropStage::Failed("Telegram Desktop не найден".into()), 4),
+                _ => (ui::DropStage::Failed("Telegram не запустился".into()), 4),
+            };
+            if let Some(p) = app.pocket.as_mut() {
+                p.stage = stage;
+            }
+            app.pocket_until = Some(Instant::now() + Duration::from_secs(secs));
+            app.render();
+            app.schedule();
             LRESULT(0)
         }
         WM_APP_DATA => {
@@ -933,10 +1140,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             {
                 let mut a = app.ask.st.lock().unwrap();
                 let base = if a.follow { max } else { a.scroll };
-                a.scroll = (base - d / 120.0 * 48.0).clamp(0.0, max);
+                a.scroll = (base - d / 120.0 * 56.0).clamp(0.0, max);
                 a.follow = a.scroll >= max - 1.0;
             }
-            app.render();
+            app.tick();
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -1001,6 +1208,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = windows::Win32::System::Ole::RevokeDragDrop(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);
             LRESULT(0)
@@ -1036,6 +1244,8 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // Перетаскивание файлов на окно требует OLE.
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--install") {
@@ -1111,6 +1321,12 @@ fn main() {
         let (media_state, media_tx) = media::spawn(hwnd.0 as isize);
         let sys_shared = sys::spawn();
         let ask_shared = ask::new(hwnd.0 as isize);
+        let (frames, frame_thread) = spawn_frames(hwnd.0 as isize);
+        let dnd = Arc::new(Mutex::new(drop::DragState::default()));
+        let target = drop::Target::new(hwnd.0 as isize, dnd.clone());
+        if let Err(e) = windows::Win32::System::Ole::RegisterDragDrop(hwnd, &target) {
+            log(&format!("drop: {e}"));
+        }
         let now = Instant::now();
         let mut app = Box::new(App {
             hwnd,
@@ -1157,6 +1373,20 @@ fn main() {
             fg_open: 0,
             fs_hits: 0,
             peek_auto: false,
+            ask_scroll: 0.0,
+            ask_tgt: 0.0,
+            frames,
+            frame_thread,
+            frames_on: false,
+            dnd,
+            pocket: None,
+            pocket_until: None,
+            pull: 0.0,
+            pull_vel: 0.0,
+            pull_target: 0.0,
+            reach: 0.0,
+            reach_target: 0.0,
+            cursor: (0.0, 0.0),
         });
         // Горячая клавиша «Спросить Claude»; занята другой программой — просто без неё.
         let hk = app.cfg().hotkey;

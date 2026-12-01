@@ -23,7 +23,7 @@ pub fn is_installed_copy() -> bool {
     me.is_some() && me == there
 }
 
-fn known(id: &windows::core::GUID) -> Option<PathBuf> {
+pub fn known(id: &windows::core::GUID) -> Option<PathBuf> {
     unsafe {
         let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let s = p.to_string().ok();

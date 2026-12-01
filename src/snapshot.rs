@@ -3,10 +3,10 @@
 use crate::ask::Ask;
 use crate::conf::Config;
 use crate::gfx::Gfx;
-use crate::gh::{Commit, Job, Run, RunState, Snapshot};
+use crate::gh::{Commit, Job, MyRepo, Profile, Run, RunState, Snapshot};
 use crate::media::Media;
 use crate::sys::{Claude, Gpu, Telemetry, Window};
-use crate::ui::{self, Mode, View};
+use crate::ui::{self, DropStage, DropView, Mode, View};
 use crate::util::now;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -70,6 +70,38 @@ fn data() -> (Snapshot, Media, Telemetry, Ask) {
         s.weeks.push((wd * 86400, d));
     }
     s.weeks.reverse();
+    // Календарь вкладов «вас»: гуще и ровнее, чем у организации.
+    s.contrib = s.weeks.iter().map(|(w, d)| (*w, d.map(|n| n * 2 + (n > 0) as u32))).collect();
+    s.me = Some(Profile {
+        login: "alice".into(),
+        name: "Alice Doe".into(),
+        avatar: String::new(),
+        bio: "Rust, Windows и немного музыки".into(),
+        url: String::new(),
+        repos: 42,
+        followers: 318,
+        created: t - 9 * 365 * 86400,
+        year: 1287,
+    });
+    let repo = |name: &str, private: bool, lang: &str, stars: u64, ago: i64, ci: Option<RunState>| MyRepo {
+        name: name.into(),
+        full: format!("alice/{name}"),
+        private,
+        fork: false,
+        lang: lang.into(),
+        stars,
+        pushed: t - ago,
+        url: String::new(),
+        ci,
+    };
+    s.my_repos = vec![
+        repo("ci-notch", false, "Rust", 214, 600, Some(RunState::Success)),
+        repo("dotfiles", false, "Shell", 12, 7200, None),
+        repo("budget-app", true, "TypeScript", 0, 86400, Some(RunState::Running)),
+        repo("pixel-weather", false, "Kotlin", 37, 3 * 86400, Some(RunState::Failure)),
+        repo("notes", true, "Python", 0, 9 * 86400, None),
+        repo("site", false, "HTML", 5, 20 * 86400, Some(RunState::Success)),
+    ];
 
     let m = Media {
         present: true,
@@ -102,8 +134,8 @@ fn data() -> (Snapshot, Media, Telemetry, Ask) {
     };
 
     let a = Ask {
-        question: "Как в Rust прочитать файл построчно?".into(),
-        answer: "Проще всего через BufReader:\n\nlet file = File::open(\"log.txt\")?;\nfor line in BufReader::new(file).lines() {\n    println!(\"{}\", line?);\n}\n\nBufReader читает кусками, поэтому даже большие файлы не грузятся в память целиком.".into(),
+        question: "Создай на рабочем столе папку Скрипты и положи туда скрипт, который чистит Temp".into(),
+        answer: "Готово:\n\n⟦ok|Папка: ~\\Desktop\\Скрипты⟧\n⟦ok|Файл: ~\\Desktop\\Скрипты\\clean-temp.ps1⟧\n\nСкрипт **удаляет файлы старше 7 дней** из `%TEMP%`:\n\n```powershell\nGet-ChildItem $env:TEMP -Recurse |\n  Where-Object LastWriteTime -lt (Get-Date).AddDays(-7) |\n  Remove-Item -Recurse -ErrorAction SilentlyContinue\n```\n\n- запуск: правый клик → *Выполнить с PowerShell*\n- ничего не трогает, кроме `Temp`".into(),
         took: Some(3.2),
         turns: 1,
         follow: false,
@@ -120,7 +152,7 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
     g.dpi = 192.0;
     let scale = 2.0;
     // (файл, раскрыта, режим, страница, настройки)
-    let scenes: [(&str, f32, Mode, usize, bool); 8] = [
+    let scenes: [(&str, f32, Mode, usize, bool); 11] = [
         ("collapsed", 0.0, Mode::Ci, 0, false),
         ("ci", 1.0, Mode::Ci, 0, false),
         ("build", 1.0, Mode::Ci, 3, false),
@@ -129,10 +161,14 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
         ("system", 1.0, Mode::Sys, 0, false),
         ("ask", 1.0, Mode::Ask, 0, false),
         ("settings", 1.0, Mode::Ci, 0, true),
+        ("profile", 1.0, Mode::Ci, 4, false),
+        ("repos", 1.0, Mode::Ci, 5, false),
+        ("pocket", 1.0, Mode::Drop, 0, false),
     ];
     for (name, x, mode, page, settings) in scenes {
         let eh = ui::panel_h(mode);
-        let (wd, hd) = ui::size(x, true, eh);
+        let (wd, hd) = ui::size(x, true, ui::panel_w(mode), eh);
+        let pocket = (mode == Mode::Drop).then(|| DropView { names: "отчёт-ноябрь.pdf и ещё 2".into(), stage: DropStage::Hover, cx: wd / 2.0 + 70.0, cy: 60.0 });
         let (wp, hp) = ((wd * scale).ceil() as i32 + 1, (hd * scale).ceil() as i32 + 1);
         let v = View {
             x,
@@ -150,6 +186,10 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
             focus: false,
             hotkey: "Ctrl+Shift+C".into(),
             ask_max: Cell::new(0.0),
+            ask_scroll: 0.0,
+            ew: ui::panel_w(mode),
+            dx: 0.0,
+            drop: pocket,
         };
         g.ensure_dib(wp, hp)?;
         g.begin(wp, hp)?;

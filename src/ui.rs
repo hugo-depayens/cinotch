@@ -13,7 +13,7 @@ pub const CH: f32 = 30.0;
 pub const EW: f32 = 580.0;
 pub const EH: f32 = 236.0;
 const P: f32 = 22.0;
-pub const PAGES: usize = 4;
+pub const PAGES: usize = 6;
 /// Страница «Сборка» с полосой прогресса.
 pub const BUILD_PAGE: usize = 3;
 pub const POLLS: [u32; 4] = [15, 30, 60, 120];
@@ -36,17 +36,53 @@ pub enum Mode {
     Media,
     Sys,
     Ask,
+    /// Над чёлкой несут файл: «кармашек» для отправки в Telegram.
+    Drop,
 }
 
 /// Панель вопросов к Claude выше остальных — ответам нужно место.
-pub const AH: f32 = 330.0;
+pub const AH: f32 = 360.0;
+
+/// «Кармашек» для файлов: ширина и высота.
+pub const DW: f32 = 380.0;
+pub const DH: f32 = 112.0;
+/// Насколько «кармашек» может съехать вбок за курсором.
+pub const PULL: f32 = 110.0;
 
 pub fn panel_h(mode: Mode) -> f32 {
-    if mode == Mode::Ask {
-        AH
-    } else {
-        EH
+    match mode {
+        Mode::Ask => AH,
+        Mode::Drop => DH,
+        _ => EH,
     }
+}
+
+pub fn panel_w(mode: Mode) -> f32 {
+    if mode == Mode::Drop {
+        DW
+    } else {
+        EW
+    }
+}
+
+/// Что сейчас с файлом над «кармашком».
+#[derive(Clone, Debug, PartialEq)]
+pub enum DropStage {
+    Hover,
+    /// Открываем Telegram.
+    Sending,
+    /// Окно «Переслать» в Telegram открыто — выбор за человеком.
+    Pick,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct DropView {
+    pub names: String,
+    pub stage: DropStage,
+    /// Курсор в координатах чёлки (DIP).
+    pub cx: f32,
+    pub cy: f32,
 }
 
 pub const MODELS: [(&str, &str); 2] = [("sonnet", "Sonnet"), ("haiku", "Haiku")];
@@ -118,9 +154,18 @@ pub struct View {
     pub hotkey: String,
     /// Сюда рисование сообщает, насколько можно прокрутить ответ.
     pub ask_max: Cell<f32>,
+    /// Прокрутка ответа с плавным доездом.
+    pub ask_scroll: f32,
+    /// Ширина раскрытой панели (у «кармашка» она меньше).
+    pub ew: f32,
+    /// Сдвиг всей чёлки вбок (запас под «кармашек» + куда он съехал за курсором).
+    pub dx: f32,
+    pub drop: Option<DropView>,
 }
 
 const WHITE: u32 = 0xf0f3f6;
+/// Фирменный голубой Telegram.
+const TG: u32 = 0x2aabee;
 const GRAY: u32 = 0x8b949e;
 const DIM: u32 = 0x6e7681;
 
@@ -133,9 +178,9 @@ pub fn has_sides(c: &Config) -> bool {
 }
 
 /// Размер всей чёлки вместе с ушками (DIP).
-pub fn size(x: f32, sides: bool, eh: f32) -> (f32, f32) {
+pub fn size(x: f32, sides: bool, ew: f32, eh: f32) -> (f32, f32) {
     let side = if sides { 2.0 * SIDE } else { 0.0 };
-    (lerp(CW, EW, x) + 2.0 * ear(x) + side, lerp(CH, eh, x).max(EAR_H))
+    (lerp(CW, ew, x) + 2.0 * ear(x) + side, lerp(CH, eh, x).max(EAR_H))
 }
 
 fn level_color(pct: f32) -> Col {
@@ -205,7 +250,7 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
     let x = v.x;
     let e = ear(x);
     let base = if has_sides(c) { SIDE } else { 0.0 };
-    let (w, h) = (lerp(CW, EW, x), lerp(CH, v.eh, x));
+    let (w, h) = (lerp(CW, v.ew, x), lerp(CH, v.eh, x));
     let rb = lerp(15.0, 26.0, x.clamp(0.0, 1.0));
     let state = overall(&s.runs);
     let art_key = format!("media:{}", m.art_rev);
@@ -214,12 +259,28 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
         Mode::Media if x > 0.2 => art_col.unwrap_or(rgb(0x8957e5, 1.0)),
         Mode::Sys if x > 0.2 => claude_pct(t, v.now).map(level_color).unwrap_or(rgb(0x58a6ff, 1.0)),
         Mode::Ask if x > 0.2 => rgb(0xd97757, 1.0),
+        Mode::Drop if x > 0.2 => rgb(TG, 1.0),
         _ => state_color(state),
     };
 
     g.fade = 1.0;
-    let Ok(geo) = g.notch(base, e, w, h, rb) else { return hits };
+    g.translate(v.dx, 0.0);
+    // Пока несут файл — почти невидимый ореол вокруг: окно «ловит» курсор и рядом с чёлкой, не только над ней.
+    if v.mode == Mode::Drop && v.drop.as_ref().is_some_and(|d| d.stage == DropStage::Hover) {
+        g.rrect(Rect::new(base - 40.0, -20.0, w + 2.0 * e + 80.0, h + 60.0), 36.0, rgb(0x000000, 0.006));
+    }
+    let Ok(geo) = g.notch(base, e, w, h, rb) else {
+        g.untranslate();
+        return hits;
+    };
     g.fill_geo(&geo, rgb(0x0b0b0d, 1.0));
+    // Плеер: размытая обложка во всю панель, сверху затемнение, чтобы читался текст.
+    if v.mode == Mode::Media && m.present && x > 0.05 {
+        let k = smooth(0.0, 1.0, x);
+        if g.art_blur(&art_key, m.art.as_ref(), &geo, Rect::new(base + e, 0.0, w, h), 0.75 * k) {
+            g.grad_geo(&geo, 0.0, rgb(0x0b0b0d, 0.25 * k), h, rgb(0x0b0b0d, 0.82 * k));
+        }
+    }
     if c.glow && (s.loaded || v.mode != Mode::Ci) {
         let pulse = if state == RunState::Running && v.mode == Mode::Ci { 0.7 + 0.3 * (v.t * 3.0).sin() } else { 1.0 };
         let a = lerp(0.28, 0.5, x.clamp(0.0, 1.0)) * pulse;
@@ -236,12 +297,15 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
             hits.push(Hit { r: Rect::new(ox, 0.0, w, h), act: Act::Expand });
         }
     }
-    let ea = smooth(0.55, 1.0, x);
+    let ea = smooth(0.45, 1.0, x);
     if ea > 0.01 {
         g.fade = ea;
         g.clip(Rect::new(ox, 0.0, w, h));
+        // Содержимое мягко выезжает сверху вслед за раскрытием.
+        g.translate(v.dx, (1.0 - ea) * -10.0);
         let mut eh = Vec::new();
         expanded(g, v, s, c, m, t, a, ox, w, h, &mut eh);
+        g.translate(v.dx, 0.0);
         g.unclip();
         if ea > 0.6 {
             hits.extend(eh);
@@ -250,6 +314,12 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
     g.fade = 1.0;
     if base > 0.0 {
         ears(g, v, c, m, t, ox, w, &art_key, &mut hits);
+    }
+    g.untranslate();
+    if v.dx != 0.0 {
+        for h in hits.iter_mut() {
+            h.r.x += v.dx;
+        }
     }
     hits
 }
@@ -362,6 +432,9 @@ fn collapsed(g: &mut Gfx, v: &View, s: &Snapshot, ox: f32, w: f32, h: f32) {
 
 #[allow(clippy::too_many_arguments)]
 fn expanded(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Telemetry, a: &Ask, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>) {
+    if v.mode == Mode::Drop {
+        return drop_view(g, v, ox, w, h);
+    }
     if !v.settings && v.mode == Mode::Ask {
         return ask_view(g, v, c, a, ox, w, h, hits);
     }
@@ -375,8 +448,16 @@ fn expanded(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
     }
     let top = 12.0;
     let right = ox + w - P;
-    let org = if s.org.is_empty() { "GitHub" } else { s.org.as_str() };
-    g.avatar(&s.org_avatar, s.avatars.get(&s.org_avatar), ox + P + 11.0, top + 14.0, 11.0, org);
+    // Страницы «Профиль» и «Мои репозитории» — про вас, остальные — про организацию.
+    let personal = !v.settings && v.page >= 4;
+    let me = s.me.clone().unwrap_or_default();
+    let (org, org_avatar) = if personal {
+        (if me.login.is_empty() { "GitHub".to_string() } else { me.login.clone() }, me.avatar.clone())
+    } else {
+        (if s.org.is_empty() { "GitHub".to_string() } else { s.org.clone() }, s.org_avatar.clone())
+    };
+    let org = org.as_str();
+    g.avatar(&org_avatar, s.avatars.get(&org_avatar), ox + P + 11.0, top + 14.0, 11.0, org);
     let tx = ox + P + 30.0;
     let tw = g.measure(org, Font::Title) + 2.0;
     g.text(org, Font::Title, Rect::new(tx, top, tw, 28.0), rgb(WHITE, 1.0));
@@ -389,13 +470,15 @@ fn expanded(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
             0 => "CI/CD".to_string(),
             1 => "Коммиты".to_string(),
             2 => format!("{} {} за год", group(year), plural(year as i64, "коммит", "коммита", "коммитов")),
+            4 => "Профиль".to_string(),
+            5 => "Мои репозитории".to_string(),
             _ if s.runs.iter().any(|r| r.state.active()) => "Идёт сборка".to_string(),
             _ => "Последняя сборка".to_string(),
         }
     };
     let capw = g.measure(&cap, Font::SmallR) + 2.0;
     g.text(&cap, Font::SmallR, Rect::new(right - capw, top, capw, 28.0), rgb(GRAY, 1.0));
-    let sub = s.tracked.join(", ");
+    let sub = if personal { me.name.clone() } else { s.tracked.join(", ") };
     let sx = tx + tw + 8.0;
     g.text(&sub, Font::Small, Rect::new(sx, top + 1.0, right - capw - 12.0 - sx, 28.0), rgb(DIM, 1.0));
 
@@ -408,6 +491,8 @@ fn expanded(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
             0 => runs_page(g, v, s, body, hits),
             1 => commits_page(g, v, s, body, hits),
             2 => info = activity_page(g, v, s, body, hits),
+            4 => info = profile_page(g, v, s, body, hits),
+            5 => repos_page(g, v, s, body, hits),
             _ => build_page(g, v, s, body, hits),
         }
     }
@@ -507,39 +592,28 @@ fn commits_page(g: &mut Gfx, v: &View, s: &Snapshot, body: Rect, hits: &mut Vec<
     }
 }
 
-/// Сетка за 52 недели; возвращает подсказку по клетке под мышью.
-fn activity_page(g: &Gfx, v: &View, s: &Snapshot, body: Rect, hits: &mut Vec<Hit>) -> Option<String> {
-    if s.weeks.is_empty() {
-        empty(g, body, if s.loaded { "GitHub считает активность…" } else { "Загрузка…" });
-        return None;
-    }
+/// Сетка за 52 недели в `area`: месяцы сверху, клетки по дням. Возвращает подсказку, недели и максимум.
+fn grid(g: &Gfx, v: &View, src: &[(i64, [u32; 7])], area: Rect, words: [&str; 3], hits: &mut Vec<Hit>) -> (Option<String>, Vec<(i64, [u32; 7])>, f32, f32) {
     let today = v.now.div_euclid(86400);
     // Неделя начинается в воскресенье (как у GitHub): 1970-01-01 — четверг.
     let this_week = today - (today + 4).rem_euclid(7);
-    let counts: std::collections::HashMap<i64, [u32; 7]> = s.weeks.iter().map(|(w, d)| (w.div_euclid(86400), *d)).collect();
+    let counts: std::collections::HashMap<i64, [u32; 7]> = src.iter().map(|(w, d)| (w.div_euclid(86400), *d)).collect();
     let weeks: Vec<(i64, [u32; 7])> = (0..52).rev().map(|k| {
         let wd = this_week - k * 7;
         (wd, counts.get(&wd).copied().unwrap_or_default())
     }).collect();
     let max = weeks.iter().flat_map(|(_, d)| d.iter()).copied().max().unwrap_or(0).max(1) as f32;
-    let lv = |n: u32| -> Col {
-        if n == 0 {
-            return rgb(0xffffff, 0.07);
-        }
-        let f = n as f32 / max;
-        rgb(if f <= 0.25 { 0x0e4429 } else if f <= 0.5 { 0x006d32 } else if f <= 0.75 { 0x26a641 } else { 0x39d353 }, 1.0)
-    };
-
-    let step = body.w / 52.0;
+    let step = (area.w / 52.0).min((area.h - 16.0) / 7.0);
     let cell = step - 2.2;
-    let gy = body.y + 16.0;
+    let x0 = area.x + (area.w - step * 52.0) / 2.0;
+    let gy = area.y + 16.0;
     let mut tip = None;
     let mut last_month = -1;
     for (i, (wd, days)) in weeks.iter().enumerate() {
-        let gx = body.x + i as f32 * step;
+        let gx = x0 + i as f32 * step;
         let (_, m, d) = civil_from_days(*wd);
         if m != last_month && d <= 7 && i < 50 {
-            g.text(MONTHS[(m - 1) as usize], Font::Tiny, Rect::new(gx, body.y, 40.0, 13.0), rgb(GRAY, 1.0));
+            g.text(MONTHS[(m - 1) as usize], Font::Tiny, Rect::new(gx, area.y, 40.0, 13.0), rgb(GRAY, 1.0));
         }
         last_month = m;
         for (j, n) in days.iter().enumerate() {
@@ -548,20 +622,31 @@ fn activity_page(g: &Gfx, v: &View, s: &Snapshot, body: Rect, hits: &mut Vec<Hit
                 continue;
             }
             let r = Rect::new(gx, gy + j as f32 * step, cell, cell);
-            g.rrect(r, 2.0, lv(*n));
+            g.rrect(r, 2.0, heat(*n, max));
             if r.grow(1.0).contains(v.mouse) {
                 let (_, mm, dd) = civil_from_days(day);
-                tip = Some(format!("{} {} · {} {}", dd, MONTHS[(mm - 1) as usize], n, plural(*n as i64, "коммит", "коммита", "коммитов")));
+                tip = Some(format!("{} {} · {} {}", dd, MONTHS[(mm - 1) as usize], n, plural(*n as i64, words[0], words[1], words[2])));
                 g.rrect(r.grow(1.0), 2.5, rgb(0xffffff, 0.35));
-                g.rrect(r, 2.0, lv(*n));
+                g.rrect(r, 2.0, heat(*n, max));
             }
         }
     }
     if let Some(t) = &tip {
-        hits.push(Hit { r: Rect::new(body.x, gy, body.w, 7.0 * step), act: Act::Info(t.clone()) });
+        hits.push(Hit { r: Rect::new(x0, gy, step * 52.0, 7.0 * step), act: Act::Info(t.clone()) });
     }
+    (tip, weeks, max, gy + 7.0 * step)
+}
 
-    // Серии: подряд дни с коммитами.
+fn heat(n: u32, max: f32) -> Col {
+    if n == 0 {
+        return rgb(0xffffff, 0.07);
+    }
+    let f = n as f32 / max;
+    rgb(if f <= 0.25 { 0x0e4429 } else if f <= 0.5 { 0x006d32 } else if f <= 0.75 { 0x26a641 } else { 0x39d353 }, 1.0)
+}
+
+/// Подряд дни с активностью: сейчас и самая длинная серия.
+fn streaks(weeks: &[(i64, [u32; 7])], today: i64) -> (usize, usize) {
     let mut daily: Vec<u32> = weeks.iter().flat_map(|(wd, d)| d.iter().enumerate().filter(move |(j, _)| wd + *j as i64 <= today).map(|(_, n)| *n)).collect();
     let (mut best, mut cur) = (0, 0);
     for n in &daily {
@@ -571,8 +656,19 @@ fn activity_page(g: &Gfx, v: &View, s: &Snapshot, body: Rect, hits: &mut Vec<Hit
     if daily.last() == Some(&0) {
         daily.pop();
     }
-    let now_streak = daily.iter().rev().take_while(|n| **n > 0).count();
-    let sy = gy + 7.0 * step + 6.0;
+    (daily.iter().rev().take_while(|n| **n > 0).count(), best)
+}
+
+/// Сетка коммитов организации за год; возвращает подсказку по клетке под мышью.
+fn activity_page(g: &Gfx, v: &View, s: &Snapshot, body: Rect, hits: &mut Vec<Hit>) -> Option<String> {
+    if s.weeks.is_empty() {
+        empty(g, body, if s.loaded { "GitHub считает активность…" } else { "Загрузка…" });
+        return None;
+    }
+    let area = Rect::new(body.x, body.y, body.w, 16.0 + 7.0 * (body.w / 52.0));
+    let (tip, weeks, max, bottom) = grid(g, v, &s.weeks, area, ["коммит", "коммита", "коммитов"], hits);
+    let (now_streak, best) = streaks(&weeks, v.now.div_euclid(86400));
+    let sy = bottom + 6.0;
     let line = format!(
         "Серия сейчас {} {} · самая длинная {} {}",
         now_streak,
@@ -584,10 +680,149 @@ fn activity_page(g: &Gfx, v: &View, s: &Snapshot, body: Rect, hits: &mut Vec<Hit
     let lx = body.x + body.w - 4.0 * 11.0 - 36.0;
     g.text("меньше", Font::Tiny, Rect::new(lx - 40.0, sy, 38.0, 16.0), rgb(DIM, 1.0));
     for (k, n) in [0u32, (max * 0.25) as u32 + 1, (max * 0.6) as u32 + 1, max as u32].iter().enumerate() {
-        g.rrect(Rect::new(lx + k as f32 * 11.0, sy + 3.5, 9.0, 9.0), 2.0, lv(*n));
+        g.rrect(Rect::new(lx + k as f32 * 11.0, sy + 3.5, 9.0, 9.0), 2.0, heat(*n, max));
     }
     g.text("больше", Font::Tiny, Rect::new(lx + 4.0 * 11.0 + 2.0, sy, 40.0, 16.0), rgb(DIM, 1.0));
     tip
+}
+
+/// «Профиль»: вы на GitHub — имя, цифры и календарь вкладов за год (как на github.com).
+fn profile_page(g: &mut Gfx, v: &View, s: &Snapshot, body: Rect, hits: &mut Vec<Hit>) -> Option<String> {
+    let Some(p) = &s.me else {
+        empty(g, body, "Загрузка профиля…");
+        return None;
+    };
+    let top = Rect::new(body.x - 8.0, body.y - 4.0, body.w + 16.0, 50.0);
+    row_bg(g, v, top);
+    hits.push(Hit { r: top, act: Act::Url(p.url.clone()) });
+    g.avatar(&p.avatar, s.avatars.get(&p.avatar), body.x + 21.0, body.y + 21.0, 21.0, &p.login);
+    let tx = body.x + 54.0;
+    let name = if p.name.is_empty() { p.login.as_str() } else { p.name.as_str() };
+    let (y0, _, _) = civil_from_days(p.created.div_euclid(86400));
+    g.text(name, Font::Title, Rect::new(tx, body.y - 1.0, 230.0, 22.0), rgb(WHITE, 1.0));
+    let line = if p.created > 0 { format!("@{} · на GitHub с {} года", p.login, y0) } else { format!("@{}", p.login) };
+    g.text(&line, Font::Small, Rect::new(tx, body.y + 20.0, 230.0, 16.0), rgb(GRAY, 1.0));
+    if !p.bio.is_empty() {
+        g.text(&p.bio, Font::Tiny, Rect::new(tx, body.y + 34.0, 230.0, 13.0), rgb(DIM, 1.0));
+    }
+    // Цифры справа: репозитории, подписчики, вклад за год.
+    let stats = [(p.repos, "репозитории"), (p.followers, "подписчики"), (p.year, "вклад за год")];
+    let colw = 82.0;
+    for (i, (n, label)) in stats.iter().rev().enumerate() {
+        let x = body.x + body.w - (i as f32 + 1.0) * colw;
+        g.text(&group(*n), Font::BoldC, Rect::new(x, body.y + 2.0, colw, 20.0), rgb(WHITE, 1.0));
+        g.text(label, Font::SmallC, Rect::new(x, body.y + 21.0, colw, 15.0), rgb(DIM, 1.0));
+    }
+    if s.contrib.is_empty() {
+        g.text("Календарь вкладов загружается…", Font::Small, Rect::new(body.x, body.y + 64.0, body.w, 16.0), rgb(DIM, 1.0));
+        return None;
+    }
+    let area = Rect::new(body.x, body.y + 52.0, body.w, body.h - 52.0);
+    let (tip, weeks, _, _) = grid(g, v, &s.contrib, area, ["вклад", "вклада", "вкладов"], hits);
+    let (now_streak, best) = streaks(&weeks, v.now.div_euclid(86400));
+    tip.or_else(|| Some(format!("Серия {} {} · рекорд {} {}", now_streak, plural(now_streak as i64, "день", "дня", "дней"), best, plural(best as i64, "день", "дня", "дней"))))
+}
+
+fn lang_color(lang: &str) -> u32 {
+    match lang {
+        "Rust" => 0xdea584,
+        "TypeScript" => 0x3178c6,
+        "JavaScript" => 0xf1e05a,
+        "Python" => 0x3572a5,
+        "Go" => 0x00add8,
+        "C#" => 0x178600,
+        "C++" => 0xf34b7d,
+        "C" => 0x555555,
+        "HTML" => 0xe34c26,
+        "CSS" | "SCSS" => 0x563d7c,
+        "Kotlin" => 0xa97bff,
+        "Swift" => 0xf05138,
+        "Java" => 0xb07219,
+        "Shell" | "PowerShell" => 0x89e051,
+        "Dart" => 0x00b4ab,
+        "Vue" => 0x41b883,
+        "PHP" => 0x4f5d95,
+        _ => 0x8b949e,
+    }
+}
+
+/// «Мои репозитории»: карточки свежих репозиториев, где вы владелец (вместе с личными приватными).
+fn repos_page(g: &Gfx, v: &View, s: &Snapshot, body: Rect, hits: &mut Vec<Hit>) {
+    if s.my_repos.is_empty() {
+        return empty(g, body, if s.me.is_some() { "Своих репозиториев нет" } else { "Загрузка…" });
+    }
+    let gap = 8.0;
+    let cw = (body.w - gap) / 2.0;
+    let ch = 44.0;
+    for (i, r) in s.my_repos.iter().take(6).enumerate() {
+        let (col, row) = ((i % 2) as f32, (i / 2) as f32);
+        let card = Rect::new(body.x + col * (cw + gap), body.y + row * (ch + 6.0), cw, ch);
+        let hov = card.contains(v.mouse);
+        g.rrect(card, 10.0, rgb(0xffffff, if hov { 0.10 } else { 0.045 }));
+        hits.push(Hit { r: card, act: Act::Url(r.url.clone()) });
+        let cx = card.x + 16.0;
+        match r.ci {
+            Some(st) => run_icon(g, st, cx, card.y + 15.0, 6.0, v.t),
+            None => g.circle(cx, card.y + 15.0, 4.5, rgb(lang_color(&r.lang), 1.0)),
+        }
+        let tx = card.x + 30.0;
+        let tw = card.w - 38.0;
+        let nw = (g.measure(&r.name, Font::Bold) + 2.0).min(tw - 20.0);
+        g.text(&r.name, Font::Bold, Rect::new(tx, card.y + 6.0, nw, 18.0), rgb(WHITE, 1.0));
+        if r.private {
+            g.text("\u{E72E}", Font::Icon, Rect::new(tx + nw + 2.0, card.y + 6.0, 16.0, 18.0), rgb(GRAY, 0.9));
+        }
+        let mut meta = Vec::new();
+        if !r.lang.is_empty() {
+            meta.push(r.lang.clone());
+        }
+        if r.stars > 0 {
+            meta.push(format!("★ {}", r.stars));
+        }
+        if r.fork {
+            meta.push("форк".into());
+        }
+        meta.push(ago(v.now - r.pushed));
+        g.text(&meta.join(" · "), Font::Small, Rect::new(tx, card.y + 24.0, tw, 15.0), rgb(DIM, 1.0));
+    }
+}
+
+/// «Кармашек»: углубление в чёлке, куда бросают файл; подсветка тянется за курсором.
+fn drop_view(g: &mut Gfx, v: &View, ox: f32, w: f32, h: f32) {
+    let Some(d) = &v.drop else { return };
+    let pocket = Rect::new(ox + 12.0, 8.0, w - 24.0, h - 20.0);
+    let hot = d.stage == DropStage::Hover;
+    g.grad_rrect(pocket, 18.0, rgb(0x000000, 0.95), rgb(0x0c1820, 1.0));
+    if hot {
+        g.clip(pocket);
+        g.spot(d.cx.clamp(pocket.x, pocket.x + pocket.w), d.cy.clamp(pocket.y, pocket.y + pocket.h), 110.0, rgb(TG, 0.30));
+        g.unclip();
+    }
+    g.inset_shadow(pocket, 18.0, 13.0, 0.9);
+    g.rrect_stroke(pocket.grow(-1.5), 16.5, rgb(TG, if hot { 0.6 } else { 0.22 }), 1.2, hot);
+
+    let cy = pocket.y + pocket.h / 2.0;
+    let ix = pocket.x + 36.0;
+    let (ring, glyph, title, sub) = match &d.stage {
+        DropStage::Hover => (rgb(TG, 0.95), "\u{E724}", "Отпустите — отправить через Telegram".to_string(), d.names.clone()),
+        DropStage::Sending => (rgb(TG, 0.35), "", "Открываю Telegram…".to_string(), d.names.clone()),
+        DropStage::Pick => (rgb(0x3fb950, 0.95), "\u{E73E}", "Выберите чат, кому скинуть".to_string(), d.names.clone()),
+        DropStage::Failed(e) => (rgb(0xff7b72, 0.95), "\u{E711}", "Не получилось".to_string(), e.clone()),
+    };
+    if d.stage == DropStage::Sending {
+        g.ring(ix, cy, 16.0, rgb(TG, 0.25), 2.4);
+        let a0 = v.t * 5.0;
+        g.arc(ix, cy, 16.0, a0, a0 + 1.9, rgb(TG, 1.0), 2.4);
+    } else {
+        // Иконка чуть «дышит», пока файл над кармашком.
+        let r = if hot { 17.0 + 1.2 * (v.t * 4.0).sin() } else { 17.0 };
+        g.circle(ix, cy, r, ring);
+        g.text(glyph, Font::IconL, Rect::new(ix - 17.0, cy - 17.0, 34.0, 34.0), rgb(0xffffff, 1.0));
+    }
+    let tx = ix + 30.0;
+    let tw = pocket.x + pocket.w - 14.0 - tx;
+    g.text(&title, Font::Bold, Rect::new(tx, cy - 19.0, tw, 20.0), rgb(WHITE, 1.0));
+    g.text(&sub, Font::Small, Rect::new(tx, cy + 1.0, tw, 17.0), rgb(GRAY, 1.0));
 }
 
 pub struct Prog {
@@ -821,18 +1056,6 @@ fn chip(g: &Gfx, v: &View, r: Rect, label: &str, on: bool) -> bool {
     hov
 }
 
-/// Ответ Claude без самых шумных пометок Markdown.
-fn plain(md: &str) -> String {
-    md.lines()
-        .map(|l| {
-            let t = l.trim_start_matches('#').trim_start();
-            let t = if l.starts_with('#') { t } else { l };
-            t.replace("**", "").replace("__", "")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// «Спросить Claude»: поле ввода, выбор модели, ответ по мере генерации.
 #[allow(clippy::too_many_arguments)]
 fn ask_view(g: &mut Gfx, v: &View, c: &Config, a: &Ask, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>) {
@@ -898,8 +1121,12 @@ fn ask_view(g: &mut Gfx, v: &View, c: &Config, a: &Ask, ox: f32, w: f32, h: f32,
     // Вопрос и ответ.
     let mut y = 90.0;
     if !a.question.is_empty() {
-        g.text(&format!("› {}", a.question), Font::Small, Rect::new(ox + P, y, w - 2.0 * P, 16.0), rgb(GRAY, 1.0));
-        y += 20.0;
+        // Вопрос — плашкой справа, как в чате.
+        let qw = (g.measure(&a.question, Font::Small) + 22.0).min(w - 2.0 * P - 60.0);
+        let q = Rect::new(right - qw, y, qw, 20.0);
+        g.rrect(q, 10.0, rgb(0xd97757, 0.22));
+        g.text(&a.question, Font::Small, Rect::new(q.x + 11.0, y + 1.0, qw - 20.0, 18.0), rgb(WHITE, 0.92));
+        y += 28.0;
     }
     let area = Rect::new(ox + P, y, w - 2.0 * P - 8.0, h - y - 44.0);
     if let Some(e) = &a.error {
@@ -911,14 +1138,17 @@ fn ask_view(g: &mut Gfx, v: &View, c: &Config, a: &Ask, ox: f32, w: f32, h: f32,
         g.arc(area.x + 7.0, area.y + 8.0, 6.0, a0, a0 + 1.8, rgb(0xd97757, 1.0), 2.0);
         g.text(&format!("Claude думает… {} с", dec1(el as f64)), Font::Small, Rect::new(area.x + 20.0, area.y, 300.0, 16.0), rgb(GRAY, 1.0));
     } else if !a.answer.is_empty() {
-        let text = plain(&a.answer);
-        // Сначала узнаём высоту, потом рисуем со сдвигом: «держимся низа», пока текст дописывается.
-        let full = g.text_wrap(&text, Rect::new(area.x, -100_000.0, area.w, 0.0), 0.0, rgb(WHITE, 0.0));
+        // Ответ с разметкой: жирный, `код`, списки, блоки кода, плашки действий. Раскладка кэшируется.
+        let full = g.md_layout(&a.answer, area.w);
         let max = (full - area.h).max(0.0);
         v.ask_max.set(max);
-        let scroll = if a.follow { max } else { a.scroll.clamp(0.0, max) };
-        g.text_wrap(&text, area, scroll, rgb(WHITE, 0.92));
+        let scroll = v.ask_scroll.clamp(0.0, max);
+        g.md_draw(area, scroll);
         if max > 0.0 {
+            // Тень сверху: видно, что выше есть ещё текст (снизу фон подсвечен, там хватает полосы прокрутки).
+            if scroll > 1.0 {
+                g.grad_rrect(Rect::new(area.x, area.y, area.w, 14.0), 0.0, rgb(0x0b0b0d, 0.9), rgb(0x0b0b0d, 0.0));
+            }
             let th = (area.h * area.h / full).max(18.0);
             let ty = area.y + (area.h - th) * (scroll / max);
             g.rrect(Rect::new(area.x + area.w + 4.0, ty, 3.0, th), 1.5, rgb(0xffffff, 0.25));
@@ -956,68 +1186,96 @@ fn ask_view(g: &mut Gfx, v: &View, c: &Config, a: &Ask, ox: f32, w: f32, h: f32,
     g.text(&status, Font::SmallR, Rect::new(right - sw, fy - 9.0, sw, 18.0), rgb(DIM, 1.0));
 }
 
-/// «Что играет»: обложка, название, кнопки, перемотка.
+/// Живой эквалайзер: четыре столбика, пока играет.
+fn eq_bars(g: &Gfx, x: f32, base: f32, hmax: f32, playing: bool, t: f32, c: Col) {
+    for k in 0..4 {
+        let ph = k as f32 * 1.7;
+        let f = if playing { 0.35 + 0.65 * (0.5 + 0.5 * (t * (5.0 + k as f32) + ph).sin()) } else { 0.25 };
+        let bh = (hmax * f).max(2.0);
+        g.rrect(Rect::new(x + k as f32 * 4.0, base - bh, 2.6, bh), 1.3, c);
+    }
+}
+
+/// «Что играет»: большая обложка с тенью, размытый фон из неё же, название, перемотка и кнопки.
 fn media_view(g: &mut Gfx, v: &View, m: &Media, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>) {
     if !m.present {
         empty(g, Rect::new(ox, 30.0, w, h - 80.0), "Сейчас ничего не играет");
         g.text("Включите музыку или видео — здесь появятся название, кнопки и перемотка", Font::SmallC, Rect::new(ox, 60.0, w, h - 80.0), rgb(DIM, 1.0));
         return;
     }
-    let art = Rect::new(ox + P, 22.0, 128.0, 128.0);
-    if g.art(&format!("media:{}", m.art_rev), m.art.as_ref(), art, 16.0).is_none() {
-        g.rrect(art, 16.0, rgb(0xffffff, 0.08));
-        g.text("\u{E8D6}", Font::IconXL, art, rgb(WHITE, 0.6));
+    let key = format!("media:{}", m.art_rev);
+    let art = Rect::new(ox + P, 18.0, 140.0, 140.0);
+    // Мягкая тень под обложкой.
+    for i in 0..7 {
+        let k = i as f32;
+        g.rrect(Rect::new(art.x - k, art.y + 4.0 - k * 0.4, art.w + 2.0 * k, art.h + 2.0 * k), 16.0 + k, rgb(0x000000, 0.06));
     }
-    let tx = art.x + art.w + 20.0;
-    let tw = ox + w - P - tx;
-    let status = if m.playing { "играет" } else { "на паузе" };
-    g.text(&format!("{} · {}", m.app, status), Font::Small, Rect::new(tx, 22.0, tw, 16.0), rgb(DIM, 1.0));
-    g.text(if m.title.is_empty() { "Без названия" } else { &m.title }, Font::Title, Rect::new(tx, 40.0, tw, 24.0), rgb(WHITE, 1.0));
-    g.text(&m.artist, Font::Body, Rect::new(tx, 64.0, tw, 18.0), rgb(GRAY, 1.0));
+    let accent = match g.art(&key, m.art.as_ref(), art, 14.0) {
+        Some(c) => c,
+        None => {
+            g.grad_rrect(art, 14.0, rgb(0x8957e5, 0.55), rgb(0x2aabee, 0.35));
+            g.text("\u{E8D6}", Font::IconXL, art, rgb(WHITE, 0.85));
+            rgb(0x8957e5, 1.0)
+        }
+    };
+    g.rrect_stroke(art, 14.0, rgb(0xffffff, 0.08), 1.0, false);
 
-    // Кнопки: назад, пауза/играть, дальше.
-    let cy = 108.0;
+    let tx = art.x + art.w + 24.0;
+    let tw = ox + w - P - tx;
+    // Источник и живой эквалайзер.
+    eq_bars(g, tx, 33.0, 10.0, m.playing, v.t, accent.a(0.95));
+    let src = if m.playing { m.app.clone() } else { format!("{} · пауза", m.app) };
+    g.text(&src, Font::Small, Rect::new(tx + 20.0, 22.0, tw - 20.0, 16.0), rgb(WHITE, 0.6));
+    g.text(if m.title.is_empty() { "Без названия" } else { &m.title }, Font::Head, Rect::new(tx, 42.0, tw, 26.0), rgb(WHITE, 1.0));
+    g.text(&m.artist, Font::Body, Rect::new(tx, 68.0, tw, 18.0), rgb(WHITE, 0.62));
+
+    // Перемотка: полоса толще под мышью, бегунок появляется при наведении.
+    let pos = m.position();
+    let frac = v.seek.unwrap_or(if m.dur > 0.0 { (pos / m.dur) as f32 } else { 0.0 }).clamp(0.0, 1.0);
+    let zone = Rect::new(tx - 6.0, 96.0, tw + 12.0, 22.0);
+    let hov = m.can_seek && (zone.contains(v.mouse) || v.seek.is_some());
+    let bh = if hov { 6.0 } else { 4.0 };
+    let bar = Rect::new(tx, 107.0 - bh / 2.0, tw, bh);
+    g.rrect(bar, bh / 2.0, rgb(0xffffff, 0.16));
+    if m.dur > 0.0 {
+        g.rrect(Rect::new(bar.x, bar.y, (bar.w * frac).max(bh), bh), bh / 2.0, rgb(WHITE, 0.95));
+        if hov {
+            g.circle(bar.x + bar.w * frac, bar.y + bh / 2.0, 7.0, rgb(WHITE, 1.0));
+        }
+        let shown = if v.seek.is_some() { frac as f64 * m.dur } else { pos };
+        g.text(&dur(shown as i64), Font::Tiny, Rect::new(tx, 116.0, 80.0, 14.0), rgb(WHITE, 0.55));
+        g.text(&format!("−{}", dur((m.dur - shown).max(0.0) as i64)), Font::SmallR, Rect::new(tx + tw - 80.0, 116.0, 80.0, 14.0), rgb(WHITE, 0.55));
+    } else {
+        g.text("прямой эфир или без длительности", Font::Tiny, Rect::new(tx, 116.0, tw, 14.0), rgb(WHITE, 0.45));
+    }
+    if m.can_seek {
+        hits.push(Hit { r: zone, act: Act::Seek(Rect::new(tx, 105.0, tw, 4.0)) });
+    }
+
+    // Кнопки: назад, пауза/играть (крупная, с ореолом цвета обложки), дальше.
+    let cy = 152.0;
     let mid = tx + tw / 2.0;
     let btns: [(f32, f32, &str, Act, bool); 3] = [
-        (mid - 54.0, 16.0, "\u{E892}", Act::Prev, m.can_prev),
-        (mid, 21.0, if m.playing { "\u{E769}" } else { "\u{E768}" }, Act::Toggle, true),
-        (mid + 54.0, 16.0, "\u{E893}", Act::Next, m.can_next),
+        (mid - 62.0, 17.0, "\u{E892}", Act::Prev, m.can_prev),
+        (mid, 22.0, if m.playing { "\u{E769}" } else { "\u{E768}" }, Act::Toggle, true),
+        (mid + 62.0, 17.0, "\u{E893}", Act::Next, m.can_next),
     ];
     for (bx, r, glyph, act, on) in btns {
         let rect = Rect::new(bx - r, cy - r, 2.0 * r, 2.0 * r);
         let hov = on && rect.contains(v.mouse);
         if act == Act::Toggle {
-            g.circle(bx, cy, r, rgb(WHITE, if hov { 1.0 } else { 0.92 }));
+            g.spot(bx, cy, 40.0, accent.a(if hov { 0.45 } else { 0.3 }));
+            g.circle(bx, cy, if hov { r + 1.0 } else { r }, rgb(WHITE, 1.0));
             g.text(glyph, Font::IconXL, rect, rgb(0x0b0b0d, 1.0));
         } else {
             if hov {
-                g.circle(bx, cy, r, rgb(0xffffff, 0.10));
+                g.circle(bx, cy, r, rgb(0xffffff, 0.12));
             }
-            g.text(glyph, Font::IconL, rect, rgb(WHITE, if on { 0.9 } else { 0.3 }));
+            g.text(glyph, Font::IconL, rect, rgb(WHITE, if on { 0.92 } else { 0.3 }));
         }
         if on {
             hits.push(Hit { r: rect, act });
         }
-    }
-
-    // Перемотка: полоса с бегунком, тянуть или щёлкнуть.
-    let bar = Rect::new(tx, 146.0, tw, 4.0);
-    let pos = m.position();
-    let frac = v.seek.unwrap_or(if m.dur > 0.0 { (pos / m.dur) as f32 } else { 0.0 }).clamp(0.0, 1.0);
-    let zone = Rect::new(bar.x - 6.0, bar.y - 9.0, bar.w + 12.0, 22.0);
-    let hov = m.can_seek && (zone.contains(v.mouse) || v.seek.is_some());
-    g.rrect(bar, 2.0, rgb(0xffffff, 0.15));
-    if m.dur > 0.0 {
-        g.rrect(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), 2.0, rgb(WHITE, 0.9));
-        g.circle(bar.x + bar.w * frac, bar.y + 2.0, if hov { 6.0 } else { 4.0 }, rgb(WHITE, 1.0));
-        let shown = if v.seek.is_some() { frac as f64 * m.dur } else { pos };
-        g.text(&dur(shown as i64), Font::Small, Rect::new(tx, 156.0, 80.0, 14.0), rgb(GRAY, 1.0));
-        g.text(&format!("−{}", dur((m.dur - shown).max(0.0) as i64)), Font::SmallR, Rect::new(tx + tw - 80.0, 156.0, 80.0, 14.0), rgb(GRAY, 1.0));
-    } else {
-        g.text("прямой эфир или без длительности", Font::Small, Rect::new(tx, 156.0, tw, 14.0), rgb(DIM, 1.0));
-    }
-    if m.can_seek {
-        hits.push(Hit { r: zone, act: Act::Seek(bar) });
     }
 }
 

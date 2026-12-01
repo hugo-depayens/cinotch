@@ -68,6 +68,36 @@ pub struct Job {
     pub completed: i64,
 }
 
+/// Ваш профиль GitHub (страница «Профиль»).
+#[derive(Clone, Debug, Default)]
+pub struct Profile {
+    pub login: String,
+    pub name: String,
+    pub avatar: String,
+    pub bio: String,
+    pub url: String,
+    pub repos: u64,
+    pub followers: u64,
+    pub created: i64,
+    /// Вклад за год по календарю GitHub (коммиты, PR, issues, ревью — во всех репозиториях).
+    pub year: u64,
+}
+
+/// Ваш репозиторий (страница «Мои репозитории»).
+#[derive(Clone, Debug)]
+pub struct MyRepo {
+    pub name: String,
+    pub full: String,
+    pub private: bool,
+    pub fork: bool,
+    pub lang: String,
+    pub stars: u64,
+    pub pushed: i64,
+    pub url: String,
+    /// Последний прогон Actions (если есть).
+    pub ci: Option<RunState>,
+}
+
 #[derive(Default)]
 pub struct Snapshot {
     pub org: String,
@@ -87,6 +117,10 @@ pub struct Snapshot {
     pub jobs: HashMap<u64, Vec<Job>>,
     /// Обычная длительность успешного прогона: ключ «репозиторий/workflow_id».
     pub typical: HashMap<String, i64>,
+    pub me: Option<Profile>,
+    pub my_repos: Vec<MyRepo>,
+    /// Календарь вкладов: недели (воскресенье — Unix) по дням.
+    pub contrib: Vec<(i64, [u32; 7])>,
 }
 
 pub fn typical_key(r: &Run) -> String {
@@ -173,6 +207,11 @@ struct Worker {
     typical: HashMap<String, (i64, i64)>,
     /// `--demo`: подмешать выдуманный идущий прогон, чтобы посмотреть полосу без настоящего CI.
     demo: Option<i64>,
+    me: Option<Profile>,
+    me_at: i64,
+    my_repos: Vec<MyRepo>,
+    my_at: i64,
+    contrib: Vec<(i64, [u32; 7])>,
 }
 
 impl Worker {
@@ -206,6 +245,11 @@ impl Worker {
             jobs_final: HashSet::new(),
             typical: HashMap::new(),
             demo: std::env::args().any(|a| a == "--demo").then(|| now() - 140),
+            me: None,
+            me_at: 0,
+            my_repos: Vec::new(),
+            my_at: 0,
+            contrib: Vec::new(),
         }
     }
 
@@ -282,6 +326,95 @@ impl Worker {
         serde_json::from_slice(&body).map(Some).map_err(|_| "Не разобрал ответ GitHub".to_string())
     }
 
+    /// GraphQL GitHub (календарь вкладов есть только там). Тот же токен, только api.github.com.
+    fn graphql(&mut self, query: &str) -> Option<Value> {
+        let token = self.token.clone()?;
+        let http = self.http.as_ref()?;
+        let auth = format!("Bearer {token}");
+        let body = serde_json::json!({ "query": query }).to_string();
+        let r = http.post("https://api.github.com/graphql", &[("Authorization", auth.as_str()), ("Content-Type", "application/json")], body.as_bytes()).ok()?;
+        if r.status != 200 {
+            return None;
+        }
+        serde_json::from_slice(&r.body).ok()
+    }
+
+    /// Профиль, свои репозитории и календарь вкладов: раз в 10–30 минут, с ETag почти бесплатно.
+    fn personal(&mut self, now: i64, err: &mut Option<String>) {
+        if self.me_at == 0 || now - self.me_at > 1800 {
+            match self.json("https://api.github.com/user") {
+                Ok(Some(v)) => {
+                    let mut p = Profile {
+                        login: s(&v["login"]),
+                        name: s(&v["name"]),
+                        avatar: s(&v["avatar_url"]),
+                        bio: s(&v["bio"]),
+                        url: s(&v["html_url"]),
+                        repos: v["public_repos"].as_u64().unwrap_or(0) + v["owned_private_repos"].as_u64().unwrap_or(0),
+                        followers: v["followers"].as_u64().unwrap_or(0),
+                        created: iso(&v["created_at"]),
+                        year: 0,
+                    };
+                    let q = "query{viewer{contributionsCollection{contributionCalendar{totalContributions weeks{firstDay contributionDays{contributionCount weekday}}}}}}";
+                    if let Some(g) = self.graphql(q) {
+                        let cal = &g["data"]["viewer"]["contributionsCollection"]["contributionCalendar"];
+                        p.year = cal["totalContributions"].as_u64().unwrap_or(0);
+                        self.contrib = arr(&cal["weeks"])
+                            .map(|w| {
+                                let mut d = [0u32; 7];
+                                for day in arr(&w["contributionDays"]) {
+                                    let i = day["weekday"].as_u64().unwrap_or(0).min(6) as usize;
+                                    d[i] = day["contributionCount"].as_u64().unwrap_or(0) as u32;
+                                }
+                                // Начало недели — воскресенье: firstDay минус его день недели.
+                                let first = parse_iso(&format!("{}T00:00:00Z", s(&w["firstDay"]))).unwrap_or(0);
+                                let wd = arr(&w["contributionDays"]).next().and_then(|d| d["weekday"].as_i64()).unwrap_or(0);
+                                (first - wd * 86400, d)
+                            })
+                            .collect();
+                    }
+                    self.me = Some(p);
+                    self.me_at = now;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    err.get_or_insert(e);
+                }
+            }
+        }
+        if self.my_at == 0 || now - self.my_at > 600 {
+            match self.json("https://api.github.com/user/repos?affiliation=owner&sort=pushed&per_page=12") {
+                Ok(Some(v)) => {
+                    let mut list: Vec<MyRepo> = arr(&v)
+                        .map(|r| MyRepo {
+                            name: s(&r["name"]),
+                            full: s(&r["full_name"]),
+                            private: r["private"].as_bool().unwrap_or(false),
+                            fork: r["fork"].as_bool().unwrap_or(false),
+                            lang: s(&r["language"]),
+                            stars: r["stargazers_count"].as_u64().unwrap_or(0),
+                            pushed: iso(&r["pushed_at"]),
+                            url: s(&r["html_url"]),
+                            ci: None,
+                        })
+                        .collect();
+                    // Статус последнего прогона у первых шести.
+                    for r in list.iter_mut().take(6) {
+                        if let Ok(Some(v)) = self.json(&format!("https://api.github.com/repos/{}/actions/runs?per_page=1", r.full)) {
+                            r.ci = arr(&v["workflow_runs"]).next().map(state_of);
+                        }
+                    }
+                    self.my_repos = list;
+                    self.my_at = now;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    err.get_or_insert(e);
+                }
+            }
+        }
+    }
+
     fn cycle(&mut self) -> bool {
         self.cfg = self.sh.cfg.lock().unwrap().clone();
         if self.http.is_none() {
@@ -304,10 +437,13 @@ impl Worker {
                 Err(e) => note(e, &mut err),
             }
         }
+        self.personal(now, &mut err);
+        let me_login = self.me.as_ref().map(|p| p.login.clone()).unwrap_or_default();
         let mut org = self.cfg.org.clone();
         if org.is_empty() {
-            if let Some((o, _)) = self.orgs.first() {
-                org = o.clone();
+            // Нет организаций — показываем свои репозитории.
+            if let Some(o) = self.orgs.first().map(|(o, _)| o.clone()).or_else(|| (!me_login.is_empty()).then(|| me_login.clone())) {
+                org = o;
                 let mut c = self.sh.cfg.lock().unwrap();
                 c.org = org.clone();
                 conf::save(&c);
@@ -329,7 +465,12 @@ impl Worker {
                 self.stats_for.clear();
                 self.first = true;
             }
-            let mut res = self.json(&format!("https://api.github.com/orgs/{org}/repos?sort=pushed&per_page=100"));
+            // Свой аккаунт вместо организации: /user/repos видит и приватные репозитории.
+            let mut res = if !me_login.is_empty() && org.eq_ignore_ascii_case(&me_login) {
+                self.json("https://api.github.com/user/repos?affiliation=owner&sort=pushed&per_page=100")
+            } else {
+                self.json(&format!("https://api.github.com/orgs/{org}/repos?sort=pushed&per_page=100"))
+            };
             if matches!(res, Err(ref e) if e.contains("не найдено")) {
                 res = self.json(&format!("https://api.github.com/users/{org}/repos?sort=pushed&per_page=100"));
             }
@@ -443,7 +584,7 @@ impl Worker {
         if self.first {
             {
                 let mut sn = self.sh.snap.lock().unwrap();
-                sn.orgs = self.orgs.iter().map(|(o, _)| o.clone()).collect();
+                sn.orgs = self.org_names();
                 sn.org_repos = self.repo_list.iter().map(|(n, _)| n.clone()).collect();
                 sn.tracked = tracked.clone();
                 sn.runs = runs.clone();
@@ -488,13 +629,14 @@ impl Worker {
         self.jobs_final.retain(|id| ids.contains(id));
 
         // Аватары — с открытого хоста, без токена.
-        let org_avatar = self.orgs.iter().find(|(o, _)| o.eq_ignore_ascii_case(&org)).map(|(_, a)| a.clone()).unwrap_or_default();
+        let me_avatar = self.me.as_ref().map(|p| p.avatar.clone()).unwrap_or_default();
+        let org_avatar = self.orgs.iter().find(|(o, _)| o.eq_ignore_ascii_case(&org)).map(|(_, a)| a.clone()).unwrap_or_else(|| if org.eq_ignore_ascii_case(&me_login) { me_avatar.clone() } else { String::new() });
         let have: HashSet<String> = self.sh.snap.lock().unwrap().avatars.keys().cloned().collect();
-        let mut need: Vec<String> = commits.iter().map(|c| c.avatar.clone()).chain(Some(org_avatar.clone())).filter(|u| u.starts_with("https://") && !have.contains(u) && !self.avatar_fail.contains(u)).collect();
+        let mut need: Vec<String> = commits.iter().map(|c| c.avatar.clone()).chain(Some(org_avatar.clone())).chain(Some(me_avatar.clone())).filter(|u| u.starts_with("https://") && !have.contains(u) && !self.avatar_fail.contains(u)).collect();
         need.dedup();
         let mut got = Vec::new();
         for url in need.into_iter().take(10) {
-            let sized = if url.contains('?') { format!("{url}&s=64") } else { format!("{url}?s=64") };
+            let sized = if url.contains('?') { format!("{url}&s=128") } else { format!("{url}?s=128") };
             match self.http.as_ref().map(|h| h.get(&sized, &[])) {
                 Some(Ok(r)) if r.status == 200 && !r.body.is_empty() => got.push((url, r.body)),
                 _ => {
@@ -507,13 +649,16 @@ impl Worker {
         {
             let mut sn = self.sh.snap.lock().unwrap();
             sn.org_avatar = org_avatar;
-            sn.orgs = self.orgs.iter().map(|(o, _)| o.clone()).collect();
+            sn.orgs = self.org_names();
             sn.org_repos = self.repo_list.iter().map(|(n, _)| n.clone()).collect();
             sn.tracked = tracked.clone();
             sn.runs = runs;
             sn.commits = commits;
             sn.weeks = weeks;
             sn.jobs = self.jobs.clone();
+            sn.me = self.me.clone();
+            sn.my_repos = self.my_repos.clone();
+            sn.contrib = self.contrib.clone();
             sn.typical = self.typical.iter().filter(|(_, (_, d))| *d > 0).map(|(k, (_, d))| (k.clone(), *d)).collect();
             if let Some(start) = self.demo {
                 demo_run(&mut sn, start);
@@ -525,6 +670,17 @@ impl Worker {
         self.publish(org, tracked, err, ev);
         self.first = false;
         active
+    }
+
+    /// Организации и ваш собственный аккаунт (его можно выбрать вместо организации).
+    fn org_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.orgs.iter().map(|(o, _)| o.clone()).collect();
+        if let Some(p) = &self.me {
+            if !p.login.is_empty() && !v.iter().any(|o| o.eq_ignore_ascii_case(&p.login)) {
+                v.push(p.login.clone());
+            }
+        }
+        v
     }
 
     fn publish(&mut self, org: String, _tracked: Vec<String>, err: Option<String>, ev: usize) {
