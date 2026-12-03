@@ -194,6 +194,7 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
         ("dev", 1.0, Mode::Dev, 0, false),
         ("colors", 1.0, Mode::Dev, 0, false),
         ("clips", 1.0, Mode::Pocket, 0, false),
+        ("perm", 1.0, Mode::Claude, 0, false),
     ];
     for (name, x, mode, page, settings) in scenes {
         let eh = ui::panel_h(mode);
@@ -290,12 +291,15 @@ fn extra(name: &str, now: i64) -> ui::Extra {
                 ("#58A6FF".into(), now - 4000),
             ];
         }
-        "sessions" => {
+        "sessions" | "perm" => {
+            if name == "perm" {
+                ex.perms = vec![ui::PermView { id: "1".into(), project: "api".into(), tool: "Bash".into(), detail: "cargo test --release".into(), left: 24 }];
+            }
             ex.sessions = vec![
-                ui::SessView { project: "api".into(), state: 1, message: "Разрешить запуск cargo test?".into(), since: now - 40 },
-                ui::SessView { project: "web".into(), state: 0, message: "Сделай тёмную тему для настроек".into(), since: now - 190 },
-                ui::SessView { project: "docs".into(), state: 2, message: "Обнови README под новый релиз".into(), since: now - 900 },
-                ui::SessView { project: "scripts".into(), state: 3, message: "Почистить старые логи".into(), since: now - 3600 },
+                ui::SessView { project: "api".into(), state: 1, message: "Разрешить запуск cargo test?".into(), since: now - 40, cost: Some(0.42), ctx: Some(38.0) },
+                ui::SessView { project: "web".into(), state: 0, message: "Сделай тёмную тему для настроек".into(), since: now - 190, cost: Some(1.87), ctx: Some(64.0) },
+                ui::SessView { project: "docs".into(), state: 2, message: "Обнови README под новый релиз".into(), since: now - 900, cost: Some(0.09), ctx: Some(12.0) },
+                ui::SessView { project: "scripts".into(), state: 3, message: "Почистить старые логи".into(), since: now - 3600, cost: None, ctx: None },
             ];
         }
         "pulse" | "status" => {

@@ -105,6 +105,7 @@ pub(super) fn settings_view(g: &Gfx, v: &View, s: &Snapshot, c: &Config, ox: f32
             toggle_row(g, v, rx, row(2), colw, "Камера и микрофон", c.privacy, Act::Privacy, hits);
             toggle_row(g, v, rx, row(3), colw, "Прятать в полноэкранном", c.hide_fullscreen, Act::HideFs, hits);
             toggle_row(g, v, rx, row(4), colw, "Раскрываться при событиях", c.peek, Act::Peek, hits);
+            toggle_row(g, v, rx, row(5), colw, "Уведомления программ", v.ex.notes_on, Act::Notes, hits);
             Some("чёлку можно и просто перетащить мышью — к краю или на другой экран".into())
         }
         1 => {
@@ -136,8 +137,7 @@ pub(super) fn settings_view(g: &Gfx, v: &View, s: &Snapshot, c: &Config, ox: f32
             choice_row(g, v, lx, row(2), colw, "Ждать ответа", &wait, Act::PermWait, hits);
             let model = MODELS.iter().find(|(k, _)| *k == c.ask_model).map(|(_, l)| *l).unwrap_or("Sonnet");
             choice_row(g, v, rx, row(0), colw, "Модель чата", model, Act::ModelCycle, hits);
-            g.text("«Разрешать из чёлки»: когда Claude Code спрашивает разрешение,", Font::Small, Rect::new(rx, row(2), colw + 8.0, 18.0), rgb(DIM, 1.0));
-            g.text("в чёлке появятся кнопки. Не ответили — спросит в терминале.", Font::Small, Rect::new(rx, row(2) + 18.0, colw + 8.0, 18.0), rgb(DIM, 1.0));
+            g.text_wrap("«Разрешать из чёлки»: когда Claude Code спрашивает разрешение, в чёлке появятся кнопки «Разрешить» и «Отклонить». Не ответили за это время — спросит терминал, как обычно.", Font::Small, Rect::new(rx, row(1) + 4.0, colw + 8.0, 80.0), rgb(DIM, 1.0));
             Some("хуки пишутся в ~/.claude/settings.json, рядом — копия прежнего файла".into())
         }
         4 => {
@@ -160,13 +160,15 @@ pub(super) fn settings_view(g: &Gfx, v: &View, s: &Snapshot, c: &Config, ox: f32
             toggle_row(g, v, lx, row(1), colw, "Проверять обновления", c.updates, Act::Updates, hits);
             toggle_row(g, v, lx, row(2), colw, "История буфера обмена", c.clipboard, Act::Clipboard, hits);
             toggle_row(g, v, lx, row(3), colw, "Не давать засыпать", c.keep_awake, Act::KeepAwake, hits);
+            let cals = if c.calendars.is_empty() { "добавить".to_string() } else { format!("{} шт.", c.calendars.len()) };
+            choice_row(g, v, lx, row(4), colw, "Календари (ICS)", &cals, Act::OpenConfig, hits);
             let ver = match &v.ex.update {
                 Some(nv) => format!("CiNotch {} · есть {nv}", env!("CARGO_PKG_VERSION")),
                 None => format!("CiNotch {}", env!("CARGO_PKG_VERSION")),
             };
             g.text(&ver, Font::Bold, Rect::new(rx, row(0), colw, 23.0), rgb(WHITE, 1.0));
             let buttons: [(&str, Act); 4] = [
-                (if v.ex.update.is_some() { "Обновить сейчас" } else { "Проверить обновления" }, Act::CheckUpdate),
+                (if v.ex.updating { "Подождите…" } else if v.ex.update.is_some() { "Обновить сейчас" } else { "Проверить обновления" }, Act::CheckUpdate),
                 ("Пройти мастер заново", Act::RerunSetup),
                 ("Открыть файл настроек", Act::OpenConfig),
                 ("Закрыть программу", Act::Quit),
@@ -180,7 +182,7 @@ pub(super) fn settings_view(g: &Gfx, v: &View, s: &Snapshot, c: &Config, ox: f32
                 g.text(label, Font::SmallC, r, rgb(WHITE, if hov { 1.0 } else { 0.8 }));
                 hits.push(Hit { r, act });
             }
-            Some("всё хранится в %APPDATA%\\CiNotch, никаких ключей в программе".into())
+            Some("календари и свои плитки — в config.json: ключи calendars и widgets".into())
         }
     }
 }

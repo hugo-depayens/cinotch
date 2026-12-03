@@ -68,6 +68,8 @@ pub struct Config {
     pub updates: bool,
     /// Сколько секунд ждать ответа в чёлке на запрос разрешения Claude (потом — как обычно, в терминале).
     pub perm_wait: u32,
+    /// Уведомления других программ на «остров» (по желанию: Windows спросит разрешение).
+    pub notes: bool,
 }
 
 pub const ALL_TABS: [&str; 8] = ["ci", "claude", "ask", "pulse", "pocket", "sys", "media", "dev"];
@@ -131,6 +133,7 @@ impl Default for Config {
             widgets: Vec::new(),
             updates: true,
             perm_wait: 30,
+            notes: false,
         }
     }
 }
@@ -196,6 +199,7 @@ pub fn load() -> (Config, bool) {
             .unwrap_or_default(),
         updates: v["updates"].as_bool().unwrap_or(d.updates),
         perm_wait: v["perm_wait"].as_u64().map(|n| n.min(600) as u32).unwrap_or(d.perm_wait),
+        notes: v["notes"].as_bool().unwrap_or(d.notes),
     };
     (c, false)
 }
@@ -233,6 +237,7 @@ pub fn save(c: &Config) {
         "widgets": c.widgets.iter().map(|(n, cmd, e)| json!({ "name": n, "cmd": cmd, "every": e })).collect::<Vec<_>>(),
         "updates": c.updates,
         "perm_wait": c.perm_wait,
+        "notes": c.notes,
     });
     let _ = std::fs::create_dir_all(dir());
     if let Ok(text) = serde_json::to_string_pretty(&v) {

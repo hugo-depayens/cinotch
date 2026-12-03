@@ -59,6 +59,10 @@ features = [
     "Foundation",
     "Media_Control",
     "Storage_Streams",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "ApplicationModel",
+    "Win32_Security_Cryptography",
 ]
 
 [profile.release]

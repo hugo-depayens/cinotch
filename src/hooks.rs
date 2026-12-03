@@ -164,7 +164,7 @@ fn ancestors() -> Vec<u32> {
 }
 
 /// Передать посылку окну чёлки. Чёлка не запущена или зависла — молча выходим.
-fn send(payload: &[u8]) {
+pub fn send(payload: &[u8]) {
     unsafe {
         let Ok(h) = FindWindowW(w!("CiNotchWindow"), PCWSTR::null()) else { return };
         let cds = COPYDATASTRUCT { dwData: COPYDATA_ID, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut _ };
@@ -493,6 +493,190 @@ pub fn installed_at(path: &Path) -> bool {
     })
 }
 
+// ---------- разрешения из чёлки (по желанию) ----------
+// Отдельный хук PermissionRequest с командой `--perm`: обычные хуки (`--hook`) он не трогает,
+// а они — его. Ставится и снимается только кнопкой в настройках.
+
+const PERM_EVENT: &str = "PermissionRequest";
+
+fn is_perm(h: &J) -> bool {
+    match h.get("command") {
+        Some(J::Str(c)) => {
+            let c = c.to_lowercase();
+            c.contains("ci-notch") && c.contains("--perm")
+        }
+        _ => false,
+    }
+}
+
+fn perm_handler(exe: &Path, wait: u32) -> J {
+    let cmd = command_for(exe).replace(" --hook", " --perm");
+    // Claude Code ждёт хук чуть дольше, чем мы ждём ответа в чёлке.
+    J::Obj(vec![("type".into(), J::Str("command".into())), ("command".into(), J::Str(cmd)), ("timeout".into(), J::Num((wait + 5).to_string()))])
+}
+
+/// Убрать (или заменить на `keep`) наши обработчики разрешений в массиве групп.
+fn strip_perm(groups: &mut Vec<J>, keep: Option<&J>) -> bool {
+    let mut found = false;
+    groups.retain_mut(|g| {
+        let Some(J::Arr(hs)) = g.get_mut("hooks") else { return true };
+        let before = hs.len();
+        let mut out = Vec::with_capacity(before);
+        for h in hs.drain(..) {
+            if !is_perm(&h) {
+                out.push(h);
+            } else if !found {
+                found = true;
+                if let Some(k) = keep {
+                    out.push(k.clone());
+                }
+            }
+        }
+        let removed = out.len() < before;
+        *hs = out;
+        !(removed && hs.is_empty())
+    });
+    found
+}
+
+/// Вписать хук разрешений. Остальное в settings.json не меняется; копия прежнего файла — рядом.
+pub fn perm_install_at(path: &Path, exe: &Path, wait: u32) -> Result<(), String> {
+    let (mut root, existed, nl) = load_settings(path)?;
+    let orig = root.clone();
+    let h = perm_handler(exe, wait);
+    {
+        let hooks = root.entry("hooks", J::Obj(Vec::new())).ok_or("settings.json: hooks — не объект")?;
+        let Some(J::Arr(groups)) = hooks.entry(PERM_EVENT, J::Arr(Vec::new())) else {
+            return Err(format!("settings.json: hooks.{PERM_EVENT} — не массив"));
+        };
+        if !strip_perm(groups, Some(&h)) {
+            groups.push(J::Obj(vec![("hooks".into(), J::Arr(vec![h.clone()]))]));
+        }
+    }
+    if existed && root == orig {
+        return Ok(());
+    }
+    let bak = backup_path(path);
+    if existed && !bak.exists() {
+        std::fs::copy(path, &bak).map_err(|e| format!("резервная копия: {e}"))?;
+    }
+    save_settings(path, &root, nl)
+}
+
+/// Снять хук разрешений; пустое после нас удаляется.
+pub fn perm_uninstall_at(path: &Path) -> Result<(), String> {
+    let (mut root, existed, nl) = load_settings(path)?;
+    if !existed {
+        return Ok(());
+    }
+    let orig = root.clone();
+    let mut drop_hooks = false;
+    if let Some(J::Obj(evs)) = root.get_mut("hooks") {
+        evs.retain_mut(|(k, v)| match v {
+            J::Arr(groups) if k == PERM_EVENT => !(strip_perm(groups, None) && groups.is_empty()),
+            _ => true,
+        });
+        drop_hooks = evs.is_empty();
+    }
+    if drop_hooks && root != orig {
+        if let J::Obj(kv) = &mut root {
+            kv.retain(|(k, _)| k != "hooks");
+        }
+    }
+    if root == orig {
+        return Ok(());
+    }
+    save_settings(path, &root, nl)
+}
+
+pub fn perm_installed_at(path: &Path) -> bool {
+    let Ok((root, true, _)) = load_settings(path) else { return false };
+    match root.get("hooks").and_then(|h| h.get(PERM_EVENT)) {
+        Some(J::Arr(groups)) => groups.iter().any(|g| matches!(g.get("hooks"), Some(J::Arr(hs)) if hs.iter().any(is_perm))),
+        _ => false,
+    }
+}
+
+/// Папка ответов чёлки на запросы разрешений.
+pub fn perm_dir() -> PathBuf {
+    crate::conf::dir().join("perm")
+}
+
+/// Коротко, что просит Claude: команда, файл или адрес.
+pub fn perm_detail(tool: &str, input: &Value) -> String {
+    let pick = ["command", "file_path", "path", "url", "pattern", "description", "prompt"].iter().find_map(|k| input[*k].as_str().filter(|s| !s.is_empty()));
+    match pick {
+        Some(s) => clip(&first_line(s), 160),
+        None if tool.is_empty() => String::new(),
+        None => clip(&input.to_string(), 160),
+    }
+}
+
+/// Решение для Claude Code: разрешить или отклонить.
+pub fn perm_output(allow: bool) -> String {
+    let decision = if allow { json!({ "behavior": "allow" }) } else { json!({ "behavior": "deny", "message": "Отклонено в CiNotch" }) };
+    json!({ "hookSpecificOutput": { "hookEventName": PERM_EVENT, "decision": decision } }).to_string()
+}
+
+/// `ci-notch.exe --perm`: показать запрос в чёлке и подождать ответа. Не ответили, чёлки нет
+/// или ждать выключено — ничего не печатаем, и Claude Code спросит в терминале как обычно.
+pub fn perm_cli() {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::stdin().lock().take(CAP as u64).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let Ok(raw) = rx.recv_timeout(Duration::from_secs(2)) else { std::process::exit(0) };
+    let Ok(v) = serde_json::from_slice::<Value>(&raw) else { return };
+    let cwd = v["cwd"].as_str().unwrap_or("");
+    if own_cwd(cwd) {
+        return;
+    }
+    let wait = crate::conf::load().0.perm_wait;
+    if wait == 0 {
+        return;
+    }
+    let tool = v["tool_name"].as_str().unwrap_or("").to_string();
+    let id = format!("{}-{}", unsafe { GetCurrentProcessId() }, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let ask = json!({ "event": "PermAsk", "id": id, "project": project_name(cwd), "tool": tool, "detail": perm_detail(&tool, &v["tool_input"]), "wait": wait, "session_id": v["session_id"], "at": now() });
+    let dir = perm_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let answer = dir.join(&id);
+    if !send_checked(ask.to_string().as_bytes()) {
+        return;
+    }
+    let t = std::time::Instant::now();
+    while t.elapsed() < Duration::from_secs(wait as u64) {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Ok(a) = std::fs::read_to_string(&answer) {
+            let _ = std::fs::remove_file(&answer);
+            match a.trim() {
+                "allow" => println!("{}", perm_output(true)),
+                "deny" => println!("{}", perm_output(false)),
+                _ => {}
+            }
+            return;
+        }
+    }
+    // Не дождались — убрать кнопки из чёлки; спросит терминал.
+    send(json!({ "event": "PermGone", "id": id }).to_string().as_bytes());
+}
+
+/// Как `send`, но говорит, дошла ли посылка (окно чёлки есть и ответило).
+fn send_checked(payload: &[u8]) -> bool {
+    unsafe {
+        let Ok(h) = FindWindowW(w!("CiNotchWindow"), PCWSTR::null()) else { return false };
+        let cds = COPYDATASTRUCT { dwData: COPYDATA_ID, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut _ };
+        let mut res = 0usize;
+        SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 500, Some(&mut res)).0 != 0 && res == 1
+    }
+}
+
 // ---------- JSON с сохранением порядка ключей ----------
 // serde_json без preserve_order сортирует ключи — настройки человека перемешались бы.
 // Поэтому свой крошечный разбор: объекты — списки пар, числа — как были написаны.
@@ -794,6 +978,47 @@ mod tests {
         assert_eq!(l[0].id, "s13");
         assert!(!l.iter().any(|s| s.id == "old-ended"));
         assert!(!l.iter().any(|s| s.id == "s0" || s.id == "s1"));
+    }
+
+    #[test]
+    fn perm_install_uninstall() {
+        let p = tmp("perm");
+        std::fs::write(&p, USER).unwrap();
+        let exe = Path::new("C:/Users/u/AppData/Local/Programs/CiNotch/ci-notch.exe");
+        install_at(&p, exe).unwrap();
+        assert!(!perm_installed_at(&p));
+        perm_install_at(&p, exe, 30).unwrap();
+        assert!(perm_installed_at(&p));
+        assert!(installed_at(&p), "обычные хуки на месте");
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert!(s.contains("ci-notch.exe --perm") && s.contains("\"timeout\": 35"));
+        // Повторно — без дублей, с новым сроком.
+        perm_install_at(&p, exe, 60).unwrap();
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(s.matches("--perm").count(), 1);
+        assert!(s.contains("\"timeout\": 65"));
+        // Снятие обычных хуков не трогает хук разрешений, и наоборот.
+        uninstall_at(&p).unwrap();
+        assert!(perm_installed_at(&p));
+        perm_uninstall_at(&p).unwrap();
+        assert!(!perm_installed_at(&p));
+        // Поставить и снять — файл как был.
+        install_at(&p, exe).unwrap();
+        let before = std::fs::read_to_string(&p).unwrap();
+        perm_install_at(&p, exe, 30).unwrap();
+        perm_uninstall_at(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+    }
+
+    #[test]
+    fn perm_json() {
+        let a: Value = serde_json::from_str(&perm_output(true)).unwrap();
+        assert_eq!(a["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
+        assert_eq!(a["hookSpecificOutput"]["decision"]["behavior"], "allow");
+        let d: Value = serde_json::from_str(&perm_output(false)).unwrap();
+        assert_eq!(d["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        assert_eq!(perm_detail("Bash", &json!({ "command": "cargo test\nsecond", "description": "x" })), "cargo test");
+        assert_eq!(perm_detail("Edit", &json!({ "file_path": "src/a.rs" })), "src/a.rs");
     }
 
     fn tmp(name: &str) -> PathBuf {

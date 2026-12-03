@@ -101,6 +101,9 @@ pub struct IslandView {
 
 #[derive(Clone, Debug)]
 pub struct SessView {
+    /// Стоимость сессии ($) и заполненность контекста (%) — из строки состояния Claude Code.
+    pub cost: Option<f32>,
+    pub ctx: Option<f32>,
     pub project: String,
     /// 0 — работает, 1 — ждёт разрешения, 2 — готово, 3 — закрыта.
     pub state: u8,
@@ -168,6 +171,23 @@ pub struct Extra {
     /// История буфера: текст и когда скопирован; вкладка показана, если история включена.
     pub clips: Vec<(String, i64)>,
     pub clip_on: bool,
+    /// Свои плитки (вывод команд), ближайшая встреча, идёт обновление, уведомления программ включены.
+    pub tiles: Vec<crate::bg::Tile>,
+    pub meeting: Option<crate::bg::Meeting>,
+    pub updating: bool,
+    pub notes_on: bool,
+    /// Claude Code просит разрешения: ждут ответа в чёлке.
+    pub perms: Vec<PermView>,
+}
+
+/// Запрос разрешения: номер, проект, инструмент, что именно, сколько секунд осталось.
+#[derive(Clone, Debug)]
+pub struct PermView {
+    pub id: String,
+    pub project: String,
+    pub tool: String,
+    pub detail: String,
+    pub left: i64,
 }
 
 /// Панель вопросов к Claude выше остальных — ответам нужно место.
@@ -309,6 +329,10 @@ pub enum Act {
     ClipCopy(usize),
     ClipDelete(usize),
     ClipClear,
+    TileRun(usize),
+    Notes,
+    /// Ответ на запрос разрешения: номер, разрешить.
+    PermAnswer(String, bool),
 }
 
 impl Act {
@@ -820,7 +844,11 @@ fn calm(g: &mut Gfx, v: &View, m: &Media, ox: f32, w: f32, h: f32) {
     let wd = (n.div_euclid(86400) + 3).rem_euclid(7) as usize;
     let months = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
     let days = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
-    let date = format!("{}, {d} {}", days[wd], months[(mo as usize + 11) % 12]);
+    let mut date = format!("{}, {d} {}", days[wd], months[(mo as usize + 11) % 12]);
+    // Скоро встреча — вместо даты.
+    if let Some(mt) = v.ex.meeting.as_ref().filter(|mt| mt.start - v.now <= 3600) {
+        date = if mt.start <= v.now { format!("сейчас · {}", mt.title) } else { format!("{} · {}", clock(mt.start, v.now, v.tz), mt.title) };
+    }
     g.text(&hm, Font::Bold, Rect::new(ox + 18.0, 0.0, 60.0, h), rgb(WHITE, 1.0));
     g.text(&date, Font::SmallR, Rect::new(ox + w * 0.4, 0.0, w * 0.6 - 16.0, h), rgb(GRAY, 1.0));
 }
@@ -1988,7 +2016,24 @@ fn sessions_view(g: &Gfx, v: &View, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>
         (n, m) => format!("работают: {n} · ждут: {m}"),
     };
     panel_title(g, ox, w, "Claude Code", "сессии", &cap);
-    let body = Rect::new(ox + P, 48.0, w - 2.0 * P, h - 48.0 - 40.0);
+    let mut body = Rect::new(ox + P, 48.0, w - 2.0 * P, h - 48.0 - 40.0);
+    // Запрос разрешения — карточкой сверху, с кнопками.
+    if let Some(p) = v.ex.perms.first() {
+        let card = Rect::new(body.x - 8.0, body.y - 2.0, body.w + 16.0, 58.0);
+        g.rrect(card, 12.0, rgb(0xd29922, 0.16));
+        g.rrect_stroke(card, 12.0, rgb(0xd29922, 0.45), 1.0, false);
+        let more = if v.ex.perms.len() > 1 { format!(" · ещё {}", v.ex.perms.len() - 1) } else { String::new() };
+        g.text(&format!("{} просит: {}{more}", p.project, p.tool), Font::Bold, Rect::new(body.x + 4.0, body.y + 2.0, body.w - 220.0, 20.0), rgb(WHITE, 1.0));
+        g.text(&p.detail, Font::Small, Rect::new(body.x + 4.0, body.y + 24.0, body.w - 220.0, 18.0), rgb(WHITE, 0.8));
+        g.text(&format!("{} с — потом спросит терминал", p.left.max(0)), Font::Tiny, Rect::new(body.x + 4.0, body.y + 40.0, body.w - 220.0, 14.0), rgb(GRAY, 1.0));
+        let (bw, bh) = (98.0, 26.0);
+        let deny = Rect::new(body.x + body.w - bw, body.y + 14.0, bw, bh);
+        let allow = Rect::new(deny.x - 8.0 - bw, body.y + 14.0, bw, bh);
+        pill(g, v, allow, "Разрешить", 0x238636, hits, Act::PermAnswer(p.id.clone(), true));
+        pill(g, v, deny, "Отклонить", 0xf85149, hits, Act::PermAnswer(p.id.clone(), false));
+        body.y += 64.0;
+        body.h -= 64.0;
+    }
     if !v.ex.hooks_ok {
         g.text("Чёлка покажет, когда агент закончил или ждёт разрешения.", Font::SmallC, Rect::new(body.x, body.y + 30.0, body.w, 18.0), rgb(GRAY, 1.0));
         g.text("Для этого она добавит свои хуки в настройки Claude Code (~/.claude/settings.json).", Font::SmallC, Rect::new(body.x, body.y + 50.0, body.w, 18.0), rgb(DIM, 1.0));
@@ -2032,7 +2077,15 @@ fn sessions_view(g: &Gfx, v: &View, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>
         g.text(&s.project, Font::Bold, Rect::new(tx, y + 1.0, body.w - colw - 30.0, 17.0), rgb(WHITE, 1.0));
         g.text(&s.message, Font::Small, Rect::new(tx, y + 17.0, body.w - colw - 30.0, 15.0), rgb(GRAY, 1.0));
         g.text(word, Font::BoldR, Rect::new(body.x + body.w - colw, y + 1.0, colw, 17.0), rgb(col, 1.0));
-        g.text(&ago(v.now - s.since), Font::SmallR, Rect::new(body.x + body.w - colw, y + 17.0, colw, 15.0), rgb(DIM, 1.0));
+        let mut meta = ago(v.now - s.since);
+        if let Some(c) = s.ctx {
+            meta = format!("контекст {}% · {meta}", c.round());
+        }
+        if let Some(c) = s.cost.filter(|c| *c >= 0.005) {
+            meta = format!("${c:.2} · {meta}");
+        }
+        let mw = g.measure(&meta, Font::SmallR).max(colw);
+        g.text(&meta, Font::SmallR, Rect::new(body.x + body.w - mw, y + 17.0, mw, 15.0), rgb(DIM, 1.0));
     }
     Some("щелчок по сессии — к её окну".into())
 }

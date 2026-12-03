@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod apps;
+mod bg;
 mod conf;
 mod drop;
 mod edit;
@@ -19,8 +20,10 @@ mod snapshot;
 mod pocket;
 mod sys;
 mod tools;
+mod notes;
 mod tg;
 mod ui;
+mod update;
 mod util;
 mod watch;
 
@@ -310,6 +313,14 @@ struct App {
     mic_muted: Option<bool>,
     /// История буфера — только в памяти.
     clips: Vec<(String, i64)>,
+    /// Плитки, календарь, уведомления, новая версия.
+    bg: Arc<bg::BgShared>,
+    updating: bool,
+    /// Запросы разрешений Claude Code: номер, проект, инструмент, что, до какого времени ждём.
+    perms: Vec<(String, String, String, String, Instant)>,
+    perm_ok: bool,
+    /// Стоимость и контекст сессий: номер сессии → ($, %).
+    stats: std::collections::HashMap<String, (Option<f32>, Option<f32>)>,
 }
 
 /// Что делает щелчок по «острову».
@@ -319,6 +330,10 @@ enum IslandAct {
     Mode(Mode),
     Session(String),
     Pocket(usize),
+    /// Открыть ссылку (подключиться к встрече).
+    Url(String),
+    /// Открыть раздел настроек.
+    Settings(usize),
 }
 
 fn key_down(vk: VIRTUAL_KEY) -> bool {
@@ -578,7 +593,10 @@ impl App {
         ui::Extra {
             island: self.island.as_ref().map(|i| i.0.clone()),
             isl: self.isl.clamp(0.0, 1.15),
-            sessions: self.sessions.iter().map(|s| ui::SessView { project: s.project.clone(), state: st(&s.state), message: s.message.clone(), since: s.since }).collect(),
+            sessions: self.sessions.iter().map(|s| {
+                let (cost, ctx) = self.stats.get(&s.id).copied().unwrap_or((None, None));
+                ui::SessView { project: s.project.clone(), state: st(&s.state), message: s.message.clone(), since: s.since, cost, ctx }
+            }).collect(),
             hooks_ok: self.hooks_ok,
             health: self.health.checks.lock().unwrap().clone(),
             pocket: self.bag.clone(),
@@ -607,7 +625,7 @@ impl App {
                 let c = self.cfg();
                 [c.hotkey, c.todo_hotkey, c.mic_hotkey, c.picker_hotkey].iter().map(|k| if k.is_empty() { "выкл".to_string() } else { hotkey_label(k) }).collect()
             },
-            perm_on: false,
+            perm_on: self.perm_ok,
             update: self.update.clone(),
             dev_tab: self.dev_tab,
             ports: self.ports.clone(),
@@ -616,6 +634,11 @@ impl App {
             mic_muted: self.mic_muted,
             clips: self.clips.clone(),
             clip_on: self.cfg().clipboard,
+            tiles: self.bg.tiles.lock().unwrap().clone(),
+            meeting: self.bg.next.lock().unwrap().clone(),
+            updating: self.updating,
+            notes_on: self.cfg().notes,
+            perms: self.perms.iter().map(|(id, project, tool, detail, until)| ui::PermView { id: id.clone(), project: project.clone(), tool: tool.clone(), detail: detail.clone(), left: until.saturating_duration_since(Instant::now()).as_secs() as i64 }).collect(),
         }
     }
 
@@ -898,6 +921,140 @@ impl App {
         self.colors.truncate(8);
         let col = (r as u32) << 16 | (g as u32) << 8 | b as u32;
         self.notify(IslandView { icon: "\u{E790}".into(), color: col, title: format!("{hex} скопирован"), sub: format!("rgb({r}, {g}, {b})"), ..Default::default() }, 2.5, IslandAct::Mode(Mode::Dev));
+    }
+
+    /// «Проверить обновления»; если новая версия уже известна — скачать, проверить и перезапуститься.
+    fn check_update(&mut self) {
+        if self.updating {
+            return;
+        }
+        let (bg, hwnd) = (self.bg.clone(), self.hwnd.0 as isize);
+        let wake = move || unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), bg::WM_APP_BG, WPARAM(0), LPARAM(0));
+        };
+        let Some(ver) = self.update.clone() else {
+            self.updating = true;
+            std::thread::spawn(move || {
+                let latest = http::Http::new().and_then(|h| bg::latest_version(&h));
+                let ev = match latest {
+                    Some(v) if bg::newer(&v, env!("CARGO_PKG_VERSION")) => bg::Ev::Update(v),
+                    Some(_) => bg::Ev::Info("Последняя версия".into(), format!("CiNotch {} — новее нет", env!("CARGO_PKG_VERSION")), 0x3fb950),
+                    None => bg::Ev::Info("Не получилось проверить".into(), "нет связи с GitHub".into(), 0xd29922),
+                };
+                bg.events.lock().unwrap().push(ev);
+                wake();
+            });
+            return;
+        };
+        if !install::is_installed_copy() {
+            open_url(&format!("https://github.com/{}/releases/latest", bg::REPO));
+            return;
+        }
+        self.updating = true;
+        self.notify(IslandView { icon: "\u{E896}".into(), color: 0x58a6ff, title: format!("Скачиваю CiNotch {ver}"), sub: "сверю контрольную сумму и перезапущусь".into(), ..Default::default() }, 4.0, IslandAct::None);
+        std::thread::spawn(move || {
+            let ev = match update::download(&ver).and_then(|b| update::swap(&install::installed_exe(), &b)) {
+                Ok(()) => bg::Ev::Restart,
+                Err(e) => bg::Ev::Info("Обновление не удалось".into(), e, 0xf85149),
+            };
+            bg.events.lock().unwrap().push(ev);
+            wake();
+        });
+    }
+
+    /// Уведомления других программ: при включении Windows может спросить разрешение.
+    fn toggle_notes(&mut self) {
+        if self.cfg().notes {
+            self.edit(|c| c.notes = false);
+            return;
+        }
+        match notes::request() {
+            Ok(true) => self.edit(|c| c.notes = true),
+            Ok(false) => self.notify(IslandView { icon: "\u{EA8F}".into(), color: 0xd29922, title: "Windows не дал доступ".into(), sub: "Параметры → Конфиденциальность → Уведомления".into(), ..Default::default() }, 5.0, IslandAct::None),
+            Err(e) => self.notify(IslandView { icon: "\u{EA8F}".into(), color: 0xf85149, title: "Уведомления недоступны".into(), sub: e, ..Default::default() }, 5.0, IslandAct::None),
+        }
+    }
+
+    /// Фоновые события: уведомления, встреча скоро, новая версия.
+    fn on_bg(&mut self) {
+        let evs = std::mem::take(&mut *self.bg.events.lock().unwrap());
+        for e in evs {
+            match e {
+                bg::Ev::Note(n) => {
+                    if !self.cfg().notes {
+                        continue;
+                    }
+                    let title = match (n.app.is_empty(), n.title.is_empty()) {
+                        (false, false) => format!("{} · {}", n.app, n.title),
+                        (true, _) => n.title.clone(),
+                        (false, true) => n.app.clone(),
+                    };
+                    self.notify(IslandView { icon: "\u{EA8F}".into(), color: 0x58a6ff, title, sub: n.body, ..Default::default() }, 5.0, IslandAct::None);
+                }
+                bg::Ev::Soon(m) => {
+                    let mins = ((m.start - util::now()) as f32 / 60.0).ceil().max(1.0) as i64;
+                    let when = util::clock(m.start, util::now(), self.tz);
+                    let (sub, act) = match m.link {
+                        Some(u) => (format!("{when} · щёлкните — подключиться"), IslandAct::Url(u)),
+                        None => (when, IslandAct::None),
+                    };
+                    self.notify(IslandView { icon: "\u{E787}".into(), color: 0x58a6ff, title: format!("Через {mins} мин: {}", m.title), sub, ..Default::default() }, 12.0, act);
+                }
+                bg::Ev::Update(v) => {
+                    self.updating = false;
+                    self.update = Some(v.clone());
+                    self.notify(IslandView { icon: "\u{E777}".into(), color: 0x3fb950, title: format!("Вышла CiNotch {v}"), sub: "щёлкните — обновить".into(), ..Default::default() }, 8.0, IslandAct::Settings(5));
+                }
+                bg::Ev::Info(title, sub, color) => {
+                    self.updating = false;
+                    self.notify(IslandView { icon: "\u{E946}".into(), color, title, sub, ..Default::default() }, 5.0, IslandAct::None);
+                }
+                bg::Ev::Restart => {
+                    let _ = std::process::Command::new(install::installed_exe()).arg("--updated").spawn();
+                    unsafe {
+                        let _ = DestroyWindow(self.hwnd);
+                    }
+                    return;
+                }
+            }
+        }
+        if self.target > 0.5 {
+            self.render();
+        }
+    }
+
+    /// Посылки `--perm` и строки состояния: запрос разрешения, «не дождались», стоимость сессии.
+    /// true — посылка наша (не событие сессии).
+    fn on_perm(&mut self, payload: &[u8]) -> bool {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) else { return false };
+        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        match v["event"].as_str() {
+            Some("PermAsk") => {
+                let wait = v["wait"].as_u64().unwrap_or(30);
+                self.perms.push((s("id"), s("project"), s("tool"), s("detail"), Instant::now() + Duration::from_secs(wait)));
+                // Показать сессии с кнопками; раскрылась сама — Esc не перехватываем.
+                if self.cfg().tab_on("claude") {
+                    let opened = self.target > 0.5;
+                    self.switch(Mode::Claude);
+                    self.peek_auto = !opened;
+                } else {
+                    let (title, sub) = (format!("{} просит: {}", s("project"), s("tool")), s("detail"));
+                    self.notify(IslandView { icon: "\u{E7BA}".into(), color: 0xd29922, title, sub, ..Default::default() }, wait as f32, IslandAct::None);
+                }
+                true
+            }
+            Some("PermGone") => {
+                let id = s("id");
+                self.perms.retain(|p| p.0 != id);
+                true
+            }
+            Some("SessStat") => {
+                let num = |k: &str| v[k].as_f64().map(|x| x as f32);
+                self.stats.insert(s("session_id"), (num("cost"), num("ctx")));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Буфер обмена изменился: текст — в историю (кроме помеченного как секретный).
@@ -1217,6 +1374,9 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
+        if !self.perms.is_empty() {
+            self.perms.retain(|p| p.4 > now);
+        }
         if self.mode == Mode::Dev && self.target > 0.5 && self.dev_tab == 0 && self.ports_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
             self.ports = tools::ports();
             self.ports_at = Some(now);
@@ -1623,6 +1783,12 @@ impl App {
                         }
                     }
                     IslandAct::None => self.target = 1.0,
+                    IslandAct::Url(u) => open_url(&u),
+                    IslandAct::Settings(i) => {
+                        self.switch(self.mode);
+                        self.settings = true;
+                        self.set_tab = i;
+                    }
                 }
             }
             Act::Model(m) => self.edit(|c| c.ask_model = m),
@@ -1676,13 +1842,46 @@ impl App {
                 let i = ui::MODELS.iter().position(|(k, _)| *k == c.ask_model).map(|i| (i + 1) % ui::MODELS.len()).unwrap_or(0);
                 c.ask_model = ui::MODELS[i].0.to_string();
             }),
-            Act::PermToggle => {}
-            Act::PermWait => self.edit(|c| {
-                let steps = [0u32, 15, 30, 60, 120];
-                let i = steps.iter().position(|s| *s == c.perm_wait).map(|i| (i + 1) % steps.len()).unwrap_or(2);
-                c.perm_wait = steps[i];
-            }),
-            Act::CheckUpdate => {}
+            Act::PermToggle => {
+                let path = hooks::settings_path();
+                let res = if self.perm_ok {
+                    hooks::perm_uninstall_at(&path)
+                } else {
+                    let exe = if install::installed_exe().exists() { install::installed_exe() } else { std::env::current_exe().unwrap_or_default() };
+                    hooks::perm_install_at(&path, &exe, self.cfg().perm_wait)
+                };
+                self.perm_ok = hooks::perm_installed_at(&path);
+                let v = match res {
+                    Ok(()) if self.perm_ok => IslandView { icon: "\u{E73E}".into(), color: 0x3fb950, title: "Разрешения — в чёлке".into(), sub: "для новых сессий Claude Code".into(), ..Default::default() },
+                    Ok(()) => IslandView { icon: "\u{E73E}".into(), color: 0x8b949e, title: "Разрешения — снова в терминале".into(), sub: "хук разрешений снят".into(), ..Default::default() },
+                    Err(e) => IslandView { icon: "\u{E711}".into(), color: 0xf85149, title: "Не получилось".into(), sub: e, ..Default::default() },
+                };
+                self.notify(v, 4.0, IslandAct::None);
+            }
+            Act::PermAnswer(id, allow) => {
+                let dir = hooks::perm_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join(&id), if allow { "allow" } else { "deny" });
+                self.perms.retain(|p| p.0 != id);
+                if self.perms.is_empty() && self.peek_auto {
+                    self.collapse();
+                }
+            }
+            Act::PermWait => {
+                self.edit(|c| {
+                    let steps = [0u32, 15, 30, 60, 120];
+                    let i = steps.iter().position(|s| *s == c.perm_wait).map(|i| (i + 1) % steps.len()).unwrap_or(2);
+                    c.perm_wait = steps[i];
+                });
+                // Хук стоит — обновить, сколько Claude Code его ждёт.
+                if self.perm_ok {
+                    let exe = if install::installed_exe().exists() { install::installed_exe() } else { std::env::current_exe().unwrap_or_default() };
+                    let _ = hooks::perm_install_at(&hooks::settings_path(), &exe, self.cfg().perm_wait);
+                }
+            }
+            Act::CheckUpdate => self.check_update(),
+            Act::TileRun(i) => *self.bg.run_now.lock().unwrap() = Some(i),
+            Act::Notes => self.toggle_notes(),
             Act::RerunSetup => self.start_setup(),
             Act::OpenConfig => unsafe {
                 let arg = format!("/select,\"{}\"", conf::path().display());
@@ -2432,6 +2631,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_COPYDATA => {
             let Some(payload) = hooks::copydata(lp) else { return DefWindowProcW(hwnd, msg, wp, lp) };
             let payload = payload.to_vec();
+            if app.on_perm(&payload) {
+                if app.target > 0.5 || app.x > 0.01 {
+                    app.render();
+                }
+                app.schedule();
+                return LRESULT(1);
+            }
             let ann = hooks::apply(&mut app.sessions, &payload, util::now());
             match ann {
                 Some(hooks::Announce::Done(project)) => {
@@ -2468,6 +2674,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.on_osd(e);
             }
             app.render();
+            app.schedule();
+            LRESULT(0)
+        }
+        bg::WM_APP_BG => {
+            app.on_bg();
             app.schedule();
             LRESULT(0)
         }
@@ -2535,6 +2746,10 @@ fn main() {
         hooks::hook_cli();
         return;
     }
+    if std::env::args().any(|a| a == "--perm") {
+        hooks::perm_cli();
+        return;
+    }
     if std::env::args().any(|a| a == "--claude-hooks") {
         // Подключить сессии Claude Code (то же, что кнопка в чёлке): хуки в ~/.claude/settings.json, с копией файла.
         let exe = if install::installed_exe().exists() { install::installed_exe() } else { std::env::current_exe().unwrap_or_default() };
@@ -2581,6 +2796,23 @@ fn main() {
     // Скачали и запустили — предлагаем установиться («Нет» — работает как есть, без установки).
     if !args.iter().any(|a| a.starts_with("--")) && install::offer() {
         return;
+    }
+    // После обновления: дождаться, пока старая версия закроется, и убрать её файл.
+    if args.iter().any(|a| a == "--updated") {
+        close_running();
+        for _ in 0..50 {
+            let gone = unsafe { windows::Win32::System::Threading::OpenMutexW(windows::Win32::System::Threading::SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\CiNotch.Single")) };
+            match gone {
+                Ok(h) => unsafe {
+                    let _ = CloseHandle(h);
+                    std::thread::sleep(Duration::from_millis(100));
+                },
+                Err(_) => break,
+            }
+        }
+    }
+    if install::is_installed_copy() {
+        update::cleanup(&install::installed_exe());
     }
     unsafe {
         let _single = CreateMutexW(None, false, w!("Local\\CiNotch.Single"));
@@ -2635,6 +2867,7 @@ fn main() {
             log(&format!("drop: {e}"));
         }
         let now = Instant::now();
+        let bg_shared = bg::spawn(hwnd.0 as isize, sh.clone());
         let mut app = Box::new(App {
             hwnd,
             g,
@@ -2741,6 +2974,11 @@ fn main() {
             colors: Vec::new(),
             mic_muted: tools::mic_muted(),
             clips: Vec::new(),
+            bg: bg_shared,
+            updating: false,
+            perms: Vec::new(),
+            perm_ok: hooks::perm_installed_at(&hooks::settings_path()),
+            stats: std::collections::HashMap::new(),
         });
         osd::register_power(hwnd.0 as isize);
         tools::keep_awake(app.cfg().keep_awake);

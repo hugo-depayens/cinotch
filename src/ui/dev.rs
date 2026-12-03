@@ -30,10 +30,7 @@ pub(super) fn dev_view(g: &mut Gfx, v: &View, c: &Config, ox: f32, w: f32, h: f3
     match v.ex.dev_tab {
         0 => ports_view(g, v, body, hits),
         1 => colors_view(g, v, body, hits),
-        _ => {
-            empty(g, body, "Свои плитки: команда и как часто её запускать — в config.json, ключ widgets");
-            None
-        }
+        _ => tiles_view(g, v, body, hits),
     }
 }
 
@@ -88,6 +85,31 @@ fn colors_view(g: &Gfx, v: &View, body: Rect, hits: &mut Vec<Hit>) -> Option<Str
         hits.push(Hit { r, act: Act::ColorCopy(i) });
     }
     Some(format!("{key} — цвет под курсором · щелчок по образцу — скопировать снова"))
+}
+
+/// Свои плитки: вывод команд из config.json, щелчок — выполнить сейчас.
+fn tiles_view(g: &Gfx, v: &View, body: Rect, hits: &mut Vec<Hit>) -> Option<String> {
+    if v.ex.tiles.is_empty() {
+        g.text("Свои плитки — как xbar: команда и как часто её запускать (в секундах).", Font::SmallC, Rect::new(body.x, body.y + 26.0, body.w, 18.0), rgb(GRAY, 1.0));
+        g.text(r#"config.json → "widgets": [{"name": "IP", "cmd": "curl -s ifconfig.me", "every": 300}]"#, Font::SmallC, Rect::new(body.x, body.y + 48.0, body.w, 18.0), rgb(DIM, 1.0));
+        let r = Rect::new(body.x + body.w / 2.0 - 84.0, body.y + 82.0, 168.0, 24.0);
+        pill(g, v, r, "Открыть файл настроек", 0x58a6ff, hits, Act::OpenConfig);
+        return None;
+    }
+    let cols = 4usize;
+    let gap = 10.0;
+    let tw = (body.w - gap * (cols as f32 - 1.0)) / cols as f32;
+    let th = 58.0;
+    for (i, t) in v.ex.tiles.iter().take(8).enumerate() {
+        let r = Rect::new(body.x + (i % cols) as f32 * (tw + gap), body.y + (i / cols) as f32 * (th + gap), tw, th);
+        let hov = r.contains(v.mouse);
+        g.rrect(r, 12.0, rgb(0xffffff, if hov { 0.10 } else { 0.05 }));
+        g.text(&t.name, Font::Small, Rect::new(r.x + 12.0, r.y + 6.0, r.w - 24.0, 18.0), rgb(GRAY, 1.0));
+        let (text, col) = if t.at == 0 { ("…".to_string(), rgb(DIM, 1.0)) } else { (t.text.clone(), if t.ok { rgb(WHITE, 1.0) } else { rgb(0xff7b72, 1.0) }) };
+        g.text(&text, Font::Bold, Rect::new(r.x + 12.0, r.y + 26.0, r.w - 24.0, 24.0), col);
+        hits.push(Hit { r, act: Act::TileRun(i) });
+    }
+    Some("щелчок по плитке — выполнить сейчас · команды из config.json, ключ widgets".into())
 }
 
 /// «Буфер» в «Кармане»: последние 20 копирований текста, только в памяти.

@@ -252,6 +252,11 @@ pub fn statusline() {
             let _ = std::fs::rename(&tmp, usage_path());
         }
     }
+    // Стоимость и контекст этой сессии — чёлке, для списка сессий (не ждём её ответа долго).
+    if let Some(id) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
+        let stat = json!({ "event": "SessStat", "session_id": id, "cost": v["cost"]["total_cost_usd"], "ctx": v["context_window"]["used_percentage"] });
+        crate::hooks::send(stat.to_string().as_bytes());
+    }
     let mut parts = Vec::new();
     if let Some(m) = v["model"]["display_name"].as_str() {
         parts.push(m.to_string());

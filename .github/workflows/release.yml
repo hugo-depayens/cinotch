@@ -26,4 +26,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: gh release create "$GITHUB_REF_NAME" target/release/ci-notch.exe --title "CiNotch $GITHUB_REF_NAME" --generate-notes
+        run: |
+          # Контрольная сумма: программа сверяет её перед самообновлением.
+          sha256sum target/release/ci-notch.exe | cut -d' ' -f1 > ci-notch.exe.sha256
+          gh release create "$GITHUB_REF_NAME" target/release/ci-notch.exe ci-notch.exe.sha256 --title "CiNotch $GITHUB_REF_NAME" --generate-notes
