@@ -45,6 +45,56 @@ pub struct Config {
     pub island: bool,
     /// Точки камеры и микрофона.
     pub privacy: bool,
+    /// Включённые вкладки: ci, claude, ask, pulse, pocket, sys, media, dev. Без «ci» GitHub не опрашивается вовсе.
+    pub tabs: Vec<String>,
+    /// Язык: «ru» или «en».
+    pub lang: String,
+    /// Первый запуск пройден (мастер показан).
+    pub setup_done: bool,
+    /// У края экрана («edge-left», «edge-right»): где по высоте, доля 0..1.
+    pub edge_y: f32,
+    /// Не давать ноутбуку засыпать.
+    pub keep_awake: bool,
+    /// Горячие клавиши: выключить микрофон, пипетка.
+    pub mic_hotkey: String,
+    pub picker_hotkey: String,
+    /// История буфера обмена (только в памяти, пароли из менеджеров не попадают).
+    pub clipboard: bool,
+    /// Календари: ссылки на ICS (Google, Outlook, iCloud дают такую ссылку без ключей).
+    pub calendars: Vec<String>,
+    /// Свои плитки: (название, команда, раз в сколько секунд).
+    pub widgets: Vec<(String, String, u32)>,
+    /// Проверять новые версии на GitHub.
+    pub updates: bool,
+    /// Сколько секунд ждать ответа в чёлке на запрос разрешения Claude (потом — как обычно, в терминале).
+    pub perm_wait: u32,
+}
+
+pub const ALL_TABS: [&str; 8] = ["ci", "claude", "ask", "pulse", "pocket", "sys", "media", "dev"];
+
+impl Config {
+    pub fn tab_on(&self, k: &str) -> bool {
+        self.tabs.iter().any(|t| t == k)
+    }
+
+    /// GitHub нужен только вкладке CI/CD.
+    pub fn github(&self) -> bool {
+        self.tab_on("ci")
+    }
+
+    pub fn edge(&self) -> bool {
+        self.anchor.starts_with("edge")
+    }
+
+    pub fn en(&self) -> bool {
+        self.lang == "en"
+    }
+}
+
+/// Язык Windows: русский, украинский, белорусский, казахский, узбекский — по-русски, иначе английский.
+pub fn system_lang() -> String {
+    let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff;
+    if matches!(id, 0x19 | 0x22 | 0x23 | 0x3f | 0x43) { "ru".into() } else { "en".into() }
 }
 
 impl Default for Config {
@@ -69,6 +119,18 @@ impl Default for Config {
             health: Vec::new(),
             island: true,
             privacy: true,
+            tabs: ALL_TABS.iter().map(|s| s.to_string()).collect(),
+            lang: system_lang(),
+            setup_done: false,
+            edge_y: 0.4,
+            keep_awake: false,
+            mic_hotkey: "ctrl+alt+m".into(),
+            picker_hotkey: "ctrl+alt+p".into(),
+            clipboard: true,
+            calendars: Vec::new(),
+            widgets: Vec::new(),
+            updates: true,
+            perm_wait: 30,
         }
     }
 }
@@ -117,6 +179,23 @@ pub fn load() -> (Config, bool) {
             .unwrap_or_default(),
         island: v["island"].as_bool().unwrap_or(d.island),
         privacy: v["privacy"].as_bool().unwrap_or(d.privacy),
+        // Старые настройки без списка вкладок: всё включено, как было; «dev» — новая, тоже включаем.
+        tabs: v["tabs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|x| ALL_TABS.contains(x)).map(String::from).collect()).unwrap_or(d.tabs),
+        lang: v["lang"].as_str().filter(|l| *l == "ru" || *l == "en").map(String::from).unwrap_or(d.lang),
+        // Файл настроек уже был — человек пользовался программой до мастера, не мучаем его.
+        setup_done: v["setup_done"].as_bool().unwrap_or(true),
+        edge_y: v["edge_y"].as_f64().map(|f| (f as f32).clamp(0.05, 0.95)).unwrap_or(d.edge_y),
+        keep_awake: v["keep_awake"].as_bool().unwrap_or(false),
+        mic_hotkey: v["mic_hotkey"].as_str().map(String::from).unwrap_or(d.mic_hotkey),
+        picker_hotkey: v["picker_hotkey"].as_str().map(String::from).unwrap_or(d.picker_hotkey),
+        clipboard: v["clipboard"].as_bool().unwrap_or(d.clipboard),
+        calendars: v["calendars"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(5).collect()).unwrap_or_default(),
+        widgets: v["widgets"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| Some((x["name"].as_str().unwrap_or("").to_string(), x["cmd"].as_str()?.to_string(), x["every"].as_u64().unwrap_or(60).clamp(5, 86400) as u32))).take(8).collect())
+            .unwrap_or_default(),
+        updates: v["updates"].as_bool().unwrap_or(d.updates),
+        perm_wait: v["perm_wait"].as_u64().map(|n| n.min(600) as u32).unwrap_or(d.perm_wait),
     };
     (c, false)
 }
@@ -142,6 +221,18 @@ pub fn save(c: &Config) {
         "health": c.health.iter().map(|(n, u)| json!({ "name": n, "url": u })).collect::<Vec<_>>(),
         "island": c.island,
         "privacy": c.privacy,
+        "tabs": c.tabs,
+        "lang": c.lang,
+        "setup_done": c.setup_done,
+        "edge_y": c.edge_y,
+        "keep_awake": c.keep_awake,
+        "mic_hotkey": c.mic_hotkey,
+        "picker_hotkey": c.picker_hotkey,
+        "clipboard": c.clipboard,
+        "calendars": c.calendars,
+        "widgets": c.widgets.iter().map(|(n, cmd, e)| json!({ "name": n, "cmd": cmd, "every": e })).collect::<Vec<_>>(),
+        "updates": c.updates,
+        "perm_wait": c.perm_wait,
     });
     let _ = std::fs::create_dir_all(dir());
     if let Ok(text) = serde_json::to_string_pretty(&v) {

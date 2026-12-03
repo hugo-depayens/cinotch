@@ -59,6 +59,9 @@ const HOTKEY_ESC: i32 = 2;
 const HOTKEY_TODO: i32 = 3;
 /// Стрелки ←→↑↓ (4..=7), пока панель раскрыта.
 const HOTKEY_ARROW: i32 = 4;
+/// Микрофон вкл/выкл и пипетка.
+const HOTKEY_MIC: i32 = 8;
+const HOTKEY_PICK: i32 = 9;
 const ARROWS: [VIRTUAL_KEY; 4] = [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN];
 
 /// Имя exe процесса, которому принадлежит окно (в нижнем регистре).
@@ -291,6 +294,12 @@ struct App {
     watch: Arc<watch::WatchShared>,
     camera: bool,
     mic: bool,
+    /// Раздел настроек; мастер первого запуска (шаг); ждём новое сочетание клавиш (строка).
+    set_tab: usize,
+    setup: Option<usize>,
+    capture: Option<u8>,
+    /// Вышла новая версия (номер).
+    update: Option<String>,
 }
 
 /// Что делает щелчок по «острову».
@@ -567,6 +576,15 @@ impl App {
             drop_left: self.drop_left,
             drop_text: self.drop_text,
             live: true,
+            set_tab: self.set_tab,
+            setup: self.setup,
+            capture: self.capture,
+            keys: {
+                let c = self.cfg();
+                [c.hotkey, c.todo_hotkey, c.mic_hotkey, c.picker_hotkey].iter().map(|k| if k.is_empty() { "выкл".to_string() } else { hotkey_label(k) }).collect()
+            },
+            perm_on: false,
+            update: self.update.clone(),
         }
     }
 
@@ -683,6 +701,7 @@ impl App {
         }
         self.target = 0.0;
         self.settings = false;
+        self.end_capture();
         self.peek_auto = false;
         self.pull_target = 0.0;
         self.reach_target = 0.0;
@@ -738,9 +757,136 @@ impl App {
         self.fg_open = fg;
     }
 
+    /// Горячие клавиши из настроек: спросить, задачи, микрофон, пипетка. Пустая строка — выключена.
+    /// Возвращает те, что не удалось занять.
+    fn register_keys(&mut self) -> Vec<String> {
+        let c = self.cfg();
+        let mut busy = Vec::new();
+        for (id, hk) in [(HOTKEY_ASK, &c.hotkey), (HOTKEY_TODO, &c.todo_hotkey), (HOTKEY_MIC, &c.mic_hotkey), (HOTKEY_PICK, &c.picker_hotkey)] {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), id);
+            }
+            if hk.is_empty() || self.capture.is_some() {
+                continue;
+            }
+            match parse_hotkey(hk) {
+                Some((mods, vk)) => unsafe {
+                    if RegisterHotKey(Some(self.hwnd), id, mods, vk).is_err() {
+                        conf::log_error(&format!("горячая клавиша {hk} занята другой программой"));
+                        busy.push(hotkey_label(hk));
+                    }
+                },
+                None => conf::log_error(&format!("не понял горячую клавишу «{hk}»")),
+            }
+        }
+        busy
+    }
+
+    /// Ждём новое сочетание: свои клавиши на время отпускаем, окно берёт клавиатуру.
+    fn begin_capture(&mut self, i: u8) {
+        self.capture = Some(i);
+        self.register_keys();
+        if !self.focus {
+            self.set_focusable(true);
+        }
+    }
+
+    fn end_capture(&mut self) {
+        if self.capture.take().is_some() {
+            self.register_keys();
+            if self.focus && self.mode != Mode::Ask {
+                self.set_focusable(false);
+            }
+        }
+    }
+
+    /// Нажатие, пока ждём сочетание. Esc — отмена, Backspace/Delete — выключить, одни модификаторы — ждём дальше.
+    fn capture_key(&mut self, vk: u16) {
+        let Some(i) = self.capture else { return };
+        let vk = VIRTUAL_KEY(vk);
+        if matches!(vk, VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN | VK_LCONTROL | VK_RCONTROL | VK_LSHIFT | VK_RSHIFT | VK_LMENU | VK_RMENU) {
+            return;
+        }
+        let combo = match vk {
+            VK_ESCAPE => return self.end_capture(),
+            VK_BACK | VK_DELETE => Some(String::new()),
+            _ => {
+                let key = match vk.0 {
+                    0x30..=0x39 | 0x41..=0x5A => Some(((vk.0 as u8) as char).to_ascii_lowercase().to_string()),
+                    0x70..=0x7B => Some(format!("f{}", vk.0 - 0x6F)),
+                    0x20 => Some("space".to_string()),
+                    _ => None,
+                };
+                let mut mods = Vec::new();
+                for (k, name) in [(VK_CONTROL, "ctrl"), (VK_SHIFT, "shift"), (VK_MENU, "alt")] {
+                    if key_down(k) {
+                        mods.push(name);
+                    }
+                }
+                if key_down(VK_LWIN) || key_down(VK_RWIN) {
+                    mods.push("win");
+                }
+                let fkey = (0x70..=0x7B).contains(&vk.0);
+                match key {
+                    Some(k) if !mods.is_empty() || fkey => Some(if mods.is_empty() { k } else { format!("{}+{k}", mods.join("+")) }),
+                    _ => None,
+                }
+            }
+        };
+        let Some(combo) = combo else { return };
+        self.edit(|c| match i {
+            0 => c.hotkey = combo.clone(),
+            1 => c.todo_hotkey = combo.clone(),
+            2 => c.mic_hotkey = combo.clone(),
+            _ => c.picker_hotkey = combo.clone(),
+        });
+        self.end_capture();
+        let busy = self.register_keys();
+        if !busy.is_empty() {
+            self.notify(IslandView { icon: "\u{E7BA}".into(), color: 0xd29922, title: format!("{} занято", busy.join(", ")), sub: "другая программа уже держит это сочетание".into(), ..Default::default() }, 4.0, IslandAct::None);
+        }
+    }
+
+    /// Клавиши инструментов: микрофон вкл/выкл или пипетка.
+    fn tool_key(&mut self, mic: bool) {
+        let _ = mic;
+    }
+
+    /// Мастер первого запуска: держим панель открытой на первом шаге.
+    fn start_setup(&mut self) {
+        self.setup = Some(0);
+        self.settings = false;
+        self.pinned = true;
+        self.x = self.x.max(0.0);
+        self.target = 1.0;
+    }
+
+    /// Текущий режим выключен в настройках — первая включённая вкладка.
+    fn first_tab(&mut self) {
+        let c = self.cfg();
+        if !ui::mode_on(&c, self.mode) {
+            if let Some(t) = ui::TABS.iter().find(|t| c.tab_on(t.1) && t.0 != Mode::Ask) {
+                self.mode = t.0;
+            } else if c.tab_on("ask") {
+                self.mode = Mode::Ask;
+            }
+        }
+    }
+
     /// Стрелка при раскрытой панели: ↑↓ — вкладки слева, ←→ — страницы внутри вкладки.
     fn arrow(&mut self, k: usize) {
         let fwd = k == 1 || k == 3;
+        if let Some(step) = self.setup {
+            if k < 2 {
+                self.setup = Some(if fwd { (step + 1).min(2) } else { step.saturating_sub(1) });
+            }
+            return;
+        }
+        if self.settings && k < 2 {
+            let n = ui::SECTIONS.len();
+            self.set_tab = if fwd { (self.set_tab + 1) % n } else { (self.set_tab + n - 1) % n };
+            return;
+        }
         self.settings = false;
         if k < 2 {
             match self.mode {
@@ -763,7 +909,11 @@ impl App {
             }
         }
         // Вкладки по кругу; «Спросить Claude» пропускаем — там поле забрало бы стрелки (для него Ctrl+Shift+C).
-        let tabs: Vec<Mode> = ui::TABS.iter().map(|t| t.0).filter(|m| *m != Mode::Ask).collect();
+        let c = self.cfg();
+        let tabs: Vec<Mode> = ui::TABS.iter().filter(|t| c.tab_on(t.1)).map(|t| t.0).filter(|m| *m != Mode::Ask).collect();
+        if tabs.is_empty() {
+            return;
+        }
         let i = tabs.iter().position(|m| *m == self.mode).unwrap_or(0);
         let n = tabs.len();
         let next = tabs[if fwd { (i + 1) % n } else { (i + n - 1) % n }];
@@ -772,7 +922,7 @@ impl App {
 
     /// Esc ловим глобально, только пока панель раскрыта не сама (не по событию CI).
     fn sync_esc(&mut self) {
-        let want = self.target > 0.5 && !self.peek_auto && !self.hidden && !self.pinned;
+        let want = self.target > 0.5 && !self.peek_auto && !self.hidden && (!self.pinned || self.setup.is_some());
         if want != self.esc_on {
             unsafe {
                 if want {
@@ -784,7 +934,7 @@ impl App {
             }
         }
         // Стрелки — тоже, но не пока печатают: тогда они двигают курсор в поле.
-        let arrows = want && self.x > 0.5 && self.edit.is_none() && self.mode != Mode::Ask && self.moving.is_none();
+        let arrows = want && self.x > 0.5 && self.edit.is_none() && self.capture.is_none() && (self.mode != Mode::Ask || self.settings || self.setup.is_some()) && self.moving.is_none();
         if arrows != self.arrows_on {
             unsafe {
                 for (k, vk) in ARROWS.iter().enumerate() {
@@ -961,6 +1111,13 @@ impl App {
 
     /// Esc: сначала закрыть поле ввода или список чатов, потом панель.
     fn escape(&mut self) {
+        if self.capture.is_some() {
+            self.end_capture();
+            return;
+        }
+        if self.setup.is_some() {
+            return;
+        }
         if self.edit.is_some() {
             self.end_edit();
             return;
@@ -1182,7 +1339,10 @@ impl App {
             }
             Act::Url(u) => open_url(&u),
             Act::Page(i) => self.page = i,
-            Act::Settings => self.settings = !self.settings,
+            Act::Settings => {
+                self.end_capture();
+                self.settings = !self.settings;
+            }
             Act::Autostart => {
                 let on = !self.cfg().autostart;
                 self.edit(|c| c.autostart = on);
@@ -1233,6 +1393,10 @@ impl App {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             Act::Info(_) | Act::Seek(_) => {}
+            Act::Ear(mode) if !ui::mode_on(&self.cfg(), mode) => {
+                self.target = 1.0;
+                self.first_tab();
+            }
             Act::Ear(mode) => {
                 if self.target > 0.5 && self.mode == mode && !self.settings {
                     self.target = 0.0;
@@ -1367,12 +1531,9 @@ impl App {
             Act::Privacy => self.edit(|c| c.privacy = !c.privacy),
             Act::Anchor => {
                 self.edit(|c| {
-                    c.anchor = match c.anchor.as_str() {
-                        "center" => "left",
-                        "left" => "right",
-                        _ => "center",
-                    }
-                    .into()
+                    let docks = ui::DOCKS;
+                    let i = docks.iter().position(|(k, _)| *k == c.anchor).map(|i| (i + 1) % docks.len()).unwrap_or(0);
+                    c.anchor = docks[i].0.into()
                 });
                 let (x, y, _, _) = self.win;
                 self.slide = Some((x, y, Instant::now()));
@@ -1397,6 +1558,87 @@ impl App {
                 }
             }
             Act::Model(m) => self.edit(|c| c.ask_model = m),
+            Act::SetTab(i) => {
+                self.end_capture();
+                self.set_tab = i;
+            }
+            Act::TabToggle(key) => {
+                let was_ci = self.cfg().github();
+                self.edit(|c| {
+                    if c.tab_on(&key) {
+                        // Последнюю вкладку не выключаем: чёлке нужно что-то показывать.
+                        if c.tabs.len() > 1 {
+                            c.tabs.retain(|t| *t != key);
+                        }
+                    } else {
+                        c.tabs.push(key.clone());
+                        c.tabs.sort_by_key(|t| conf::ALL_TABS.iter().position(|a| a == t));
+                    }
+                });
+                if !was_ci && self.cfg().github() {
+                    self.refresh();
+                }
+                if self.setup.is_none() {
+                    self.first_tab();
+                }
+            }
+            Act::Lang => self.edit(|c| c.lang = if c.en() { "ru".into() } else { "en".into() }),
+            Act::HotkeyEdit(i) => {
+                if self.capture == Some(i) {
+                    self.end_capture();
+                } else {
+                    self.begin_capture(i);
+                }
+            }
+            Act::Updates => self.edit(|c| c.updates = !c.updates),
+            Act::Clipboard => self.edit(|c| c.clipboard = !c.clipboard),
+            Act::KeepAwake => self.edit(|c| c.keep_awake = !c.keep_awake),
+            Act::ModelCycle => self.edit(|c| {
+                let i = ui::MODELS.iter().position(|(k, _)| *k == c.ask_model).map(|i| (i + 1) % ui::MODELS.len()).unwrap_or(0);
+                c.ask_model = ui::MODELS[i].0.to_string();
+            }),
+            Act::PermToggle => {}
+            Act::PermWait => self.edit(|c| {
+                let steps = [0u32, 15, 30, 60, 120];
+                let i = steps.iter().position(|s| *s == c.perm_wait).map(|i| (i + 1) % steps.len()).unwrap_or(2);
+                c.perm_wait = steps[i];
+            }),
+            Act::CheckUpdate => {}
+            Act::RerunSetup => self.start_setup(),
+            Act::OpenConfig => unsafe {
+                let arg = format!("/select,\"{}\"", conf::path().display());
+                ShellExecuteW(None, w!("open"), w!("explorer.exe"), &HSTRING::from(arg), PCWSTR::null(), SW_SHOWNORMAL);
+            },
+            Act::Setup(n) => self.setup = Some(n.min(2)),
+            Act::SetupPick(p) => {
+                self.edit(|c| {
+                    if p == 0 {
+                        c.tabs = conf::ALL_TABS.iter().map(|s| s.to_string()).collect();
+                    } else {
+                        c.tabs = ["pocket", "sys", "media", "dev"].iter().map(|s| s.to_string()).collect();
+                        if c.right == "claude" {
+                            c.right = "time".into();
+                        }
+                    }
+                });
+                if p == 0 {
+                    self.refresh();
+                }
+                self.setup = Some(1);
+            }
+            Act::SetupDock(k) => {
+                self.edit(|c| c.anchor = k);
+                let (x, y, _, _) = self.win;
+                self.slide = Some((x, y, Instant::now()));
+            }
+            Act::SetupLang(en) => self.edit(|c| c.lang = if en { "en".into() } else { "ru".into() }),
+            Act::SetupDone => {
+                self.edit(|c| c.setup_done = true);
+                self.setup = None;
+                self.pinned = false;
+                self.first_tab();
+                self.switch(self.mode);
+            }
             Act::RightMode => self.edit(|c| {
                 let i = RIGHTS.iter().position(|(k, _)| *k == c.right).map(|i| (i + 1) % RIGHTS.len()).unwrap_or(0);
                 c.right = RIGHTS[i].0.to_string();
@@ -1436,6 +1678,11 @@ impl App {
 
     /// Открыть вкладку (не сворачивая, если уже раскрыта).
     fn switch(&mut self, mode: Mode) {
+        if !ui::mode_on(&self.cfg(), mode) {
+            self.target = 1.0;
+            return self.first_tab();
+        }
+        self.end_capture();
         if mode == Mode::Ask {
             return self.open_ask();
         }
@@ -1971,6 +2218,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.escape();
             } else if (HOTKEY_ARROW..HOTKEY_ARROW + 4).contains(&(wp.0 as i32)) {
                 app.arrow((wp.0 as i32 - HOTKEY_ARROW) as usize);
+            } else if wp.0 as i32 == HOTKEY_MIC || wp.0 as i32 == HOTKEY_PICK {
+                app.tool_key(wp.0 as i32 == HOTKEY_MIC);
             } else if wp.0 as i32 == HOTKEY_TODO {
                 if app.mode == Mode::Pocket && app.pocket_tab == 1 && app.target > 0.5 && app.focus {
                     app.collapse();
@@ -1986,6 +2235,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.schedule();
             LRESULT(0)
         }
+        WM_KEYDOWN | WM_SYSKEYDOWN if app.capture.is_some() => {
+            app.capture_key((wp.0 & 0xffff) as u16);
+            app.render();
+            app.schedule();
+            LRESULT(0)
+        }
+        WM_CHAR | WM_SYSCHAR if app.capture.is_some() => LRESULT(0),
         WM_CHAR if app.focus => {
             app.type_char((wp.0 & 0xffff) as u16);
             app.render();
@@ -2337,6 +2593,10 @@ fn main() {
             watch: watch::spawn(hwnd.0 as isize),
             camera: false,
             mic: false,
+            set_tab: 0,
+            setup: None,
+            capture: None,
+            update: None,
         });
         osd::register_power(hwnd.0 as isize);
         // Прошлая сессия: если есть что открыть — предложим «островом».
@@ -2350,22 +2610,13 @@ fn main() {
                 );
             }
         }
-        // Горячая клавиша «Спросить Claude»; занята другой программой — просто без неё.
-        let hk = app.cfg().hotkey;
-        match parse_hotkey(&hk) {
-            Some((mods, vk)) => {
-                if RegisterHotKey(Some(hwnd), HOTKEY_ASK, mods, vk).is_err() {
-                    conf::log_error(&format!("горячая клавиша {hk} занята другой программой"));
-                }
-            }
-            None => conf::log_error(&format!("не понял горячую клавишу «{hk}»")),
+        // Горячие клавиши; занята другой программой — просто без неё.
+        app.register_keys();
+        // Мастер первого запуска: панель открыта, пока не нажмут «Готово».
+        if !app.cfg().setup_done {
+            app.start_setup();
         }
-        let hk = app.cfg().todo_hotkey;
-        if let Some((mods, vk)) = parse_hotkey(&hk) {
-            if RegisterHotKey(Some(hwnd), HOTKEY_TODO, mods, vk).is_err() {
-                conf::log_error(&format!("горячая клавиша {hk} занята другой программой"));
-            }
-        }
+        app.first_tab();
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == "--open") {
             app.pinned = true;

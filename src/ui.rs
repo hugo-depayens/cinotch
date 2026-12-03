@@ -8,6 +8,9 @@ use std::cell::Cell;
 use crate::sys::{Claude, Telemetry};
 use crate::util::*;
 
+mod settings;
+pub use settings::{DOCKS, SECTIONS};
+
 pub const CW: f32 = 300.0;
 pub const CH: f32 = 30.0;
 pub const EW: f32 = 640.0;
@@ -49,18 +52,31 @@ pub enum Mode {
     Pulse,
     /// «Карман»: полка, задачи, прошлая сессия.
     Pocket,
+    /// «Инструменты»: порты, пипетка, свои плитки.
+    Dev,
 }
 
 /// Вкладки слева: режим, значок, подпись.
-pub const TABS: [(Mode, &str, &str); 7] = [
-    (Mode::Ci, "\u{E943}", "CI/CD"),
-    (Mode::Claude, "\u{E99A}", "Сессии Claude"),
-    (Mode::Ask, "\u{E8F2}", "Спросить Claude"),
-    (Mode::Pulse, "\u{E95E}", "Пульс"),
-    (Mode::Pocket, "\u{E7B8}", "Карман"),
-    (Mode::Sys, "\u{E7F4}", "Система"),
-    (Mode::Media, "\u{E8D6}", "Музыка"),
+pub const TABS: [(Mode, &str, &str, &str); 8] = [
+    (Mode::Ci, "ci", "\u{E943}", "CI/CD"),
+    (Mode::Claude, "claude", "\u{E99A}", "Сессии Claude"),
+    (Mode::Ask, "ask", "\u{E8F2}", "Спросить Claude"),
+    (Mode::Pulse, "pulse", "\u{E95E}", "Пульс"),
+    (Mode::Pocket, "pocket", "\u{E7B8}", "Карман"),
+    (Mode::Sys, "sys", "\u{E7F4}", "Система"),
+    (Mode::Media, "media", "\u{E8D6}", "Музыка"),
+    (Mode::Dev, "dev", "\u{E74C}", "Инструменты"),
 ];
+
+/// Ключ вкладки режима (для настройки «какие вкладки показывать»).
+pub fn tab_key(m: Mode) -> &'static str {
+    TABS.iter().find(|t| t.0 == m).map(|t| t.1).unwrap_or("")
+}
+
+/// Включена ли вкладка режима; «кармашек» для файлов — всегда.
+pub fn mode_on(c: &Config, m: Mode) -> bool {
+    m == Mode::Drop || c.tab_on(tab_key(m))
+}
 
 /// Что сейчас вводят в поле (кроме вопроса к Claude).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,6 +146,18 @@ pub struct Extra {
     pub drop_text: bool,
     /// Настоящая программа (не снимок для README): проверять, что файлы полки на месте.
     pub live: bool,
+    /// Раздел настроек.
+    pub set_tab: usize,
+    /// Мастер первого запуска: шаг.
+    pub setup: Option<usize>,
+    /// Ждём новое сочетание клавиш для строки (номер).
+    pub capture: Option<u8>,
+    /// Подписи сочетаний: спросить, задачи, микрофон, пипетка.
+    pub keys: Vec<String>,
+    /// Хук разрешений подключён.
+    pub perm_on: bool,
+    /// Вышла новая версия.
+    pub update: Option<String>,
 }
 
 /// Панель вопросов к Claude выше остальных — ответам нужно место.
@@ -239,6 +267,30 @@ pub enum Act {
     Privacy,
     Anchor,
     IslandClick,
+    /// Раздел настроек.
+    SetTab(usize),
+    /// Вкл/выкл вкладку по ключу.
+    TabToggle(String),
+    Lang,
+    /// Поменять сочетание: 0 — спросить, 1 — задачи, 2 — микрофон, 3 — пипетка.
+    HotkeyEdit(u8),
+    Updates,
+    Clipboard,
+    KeepAwake,
+    ModelCycle,
+    PermToggle,
+    PermWait,
+    CheckUpdate,
+    RerunSetup,
+    OpenConfig,
+    /// Мастер: перейти на шаг.
+    Setup(usize),
+    /// Мастер: 0 — для кода, 1 — для всех.
+    SetupPick(u8),
+    SetupDock(String),
+    /// Мастер: язык (true — English).
+    SetupLang(bool),
+    SetupDone,
 }
 
 impl Act {
@@ -377,7 +429,10 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
     let state = overall(&s.runs);
     let art_key = format!("media:{}", m.art_rev);
     let art_col = if m.present { g.art_avg(&art_key, m.art.as_ref()) } else { None };
+    let calm_col = art_col.filter(|_| m.playing).unwrap_or(rgb(0x58a6ff, 1.0));
     let col = match v.mode {
+        _ if x > 0.2 && (v.settings || v.ex.setup.is_some()) => rgb(0x58a6ff, 1.0),
+        Mode::Dev if x > 0.2 => rgb(0xa371f7, 1.0),
         Mode::Media if x > 0.2 => art_col.unwrap_or(rgb(0x8957e5, 1.0)),
         Mode::Sys if x > 0.2 => claude_pct(t, v.now).map(level_color).unwrap_or(rgb(0x58a6ff, 1.0)),
         Mode::Ask if x > 0.2 => rgb(0xd97757, 1.0),
@@ -386,6 +441,7 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
         Mode::Pulse if x > 0.2 => if v.ex.health.iter().any(|c| c.up == Some(false)) { rgb(0xf85149, 1.0) } else { rgb(0x3fb950, 1.0) },
         Mode::Pocket if x > 0.2 => rgb(0xd29922, 1.0),
         _ if isl > 0.3 && x < 0.2 => v.ex.island.as_ref().map(|i| rgb(i.color, 1.0)).unwrap_or(state_color(state)),
+        _ if !c.github() => calm_col,
         _ => state_color(state),
     };
 
@@ -438,7 +494,7 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
             g.grad_geo(&geo, 0.0, rgb(0x0b0b0d, 0.25 * k), h, rgb(0x0b0b0d, 0.82 * k));
         }
     }
-    if c.glow && (s.loaded || v.mode != Mode::Ci) {
+    if c.glow && (s.loaded || v.mode != Mode::Ci || !c.github()) {
         let pulse = if state == RunState::Running && v.mode == Mode::Ci { 0.7 + 0.3 * (v.t * 3.0).sin() } else { 1.0 };
         let a = lerp(0.28, 0.5, x.clamp(0.0, 1.0)) * pulse;
         g.glow_any(&shape, col.a(a), h * lerp(0.05, 0.55, x.clamp(0.0, 1.0)), h);
@@ -452,7 +508,11 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
         let (cf, ifade) = (1.0 - smooth(0.0, 0.5, isl), smooth(0.5, 1.0, isl));
         if cf > 0.01 {
             g.fade = ca * cf;
-            collapsed(g, v, s, ox, w, h);
+            if c.github() {
+                collapsed(g, v, s, ox, w, h);
+            } else {
+                calm(g, v, m, ox, w, h);
+            }
         }
         if ifade > 0.01 {
             if let Some(i) = &v.ex.island {
@@ -616,13 +676,44 @@ fn collapsed(g: &mut Gfx, v: &View, s: &Snapshot, ox: f32, w: f32, h: f32) {
     }
 }
 
+/// Свёрнутая чёлка без GitHub: что играет, иначе часы и дата.
+fn calm(g: &mut Gfx, v: &View, m: &Media, ox: f32, w: f32, h: f32) {
+    let cy = h / 2.0;
+    if m.present && !m.title.is_empty() {
+        eq_bars(g, ox + 14.0, cy + 5.0, 10.0, m.playing, v.t, rgb(0x30d158, 1.0));
+        let label = if m.artist.is_empty() { m.title.clone() } else { format!("{} · {}", m.title, m.artist) };
+        g.text(&label, Font::Bold, Rect::new(ox + 34.0, 0.0, w - 48.0, h), rgb(WHITE, if m.playing { 1.0 } else { 0.7 }));
+        return;
+    }
+    let n = v.now + v.tz;
+    let hm = format!("{:02}:{:02}", n.rem_euclid(86400) / 3600, n.rem_euclid(86400) % 3600 / 60);
+    let (_, mo, d) = civil_from_days(n.div_euclid(86400));
+    let wd = (n.div_euclid(86400) + 3).rem_euclid(7) as usize;
+    let months = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+    let days = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
+    let date = format!("{}, {d} {}", days[wd], months[(mo as usize + 11) % 12]);
+    g.text(&hm, Font::Bold, Rect::new(ox + 18.0, 0.0, 60.0, h), rgb(WHITE, 1.0));
+    g.text(&date, Font::SmallR, Rect::new(ox + w * 0.4, 0.0, w * 0.6 - 16.0, h), rgb(GRAY, 1.0));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expanded(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Telemetry, a: &Ask, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>) {
     if v.mode == Mode::Drop {
         return drop_view(g, v, ox, w, h);
     }
-    rail(g, v, ox, h, hits);
+    if let Some(step) = v.ex.setup {
+        return settings::setup_view(g, v, c, ox, w, h, step, hits);
+    }
+    rail(g, v, c, ox, h, hits);
     let (ox, w) = (ox + RAIL, w - RAIL);
+    if v.settings {
+        let info = settings::settings_view(g, v, s, c, ox, w, h, hits);
+        return footer(g, v, s, ox, w, h, info, hits);
+    }
+    if v.mode == Mode::Dev {
+        let info = dev_view(g, v, ox, w, h, hits);
+        return footer(g, v, s, ox, w, h, info, hits);
+    }
     if !v.settings {
         match v.mode {
             Mode::Claude => {
@@ -689,17 +780,13 @@ fn expanded(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
 
     let body = Rect::new(ox + P, 48.0, w - 2.0 * P, h - 48.0 - 40.0);
     let mut info: Option<String> = None;
-    if v.settings {
-        settings(g, v, s, c, body, hits);
-    } else {
-        match v.page {
-            0 => runs_page(g, v, s, body, hits),
-            1 => commits_page(g, v, s, body, hits),
-            2 => info = activity_page(g, v, s, body, hits),
-            4 => info = profile_page(g, v, s, body, hits),
-            5 => repos_page(g, v, s, body, hits),
-            _ => build_page(g, v, s, body, hits),
-        }
+    match v.page {
+        0 => runs_page(g, v, s, body, hits),
+        1 => commits_page(g, v, s, body, hits),
+        2 => info = activity_page(g, v, s, body, hits),
+        4 => info = profile_page(g, v, s, body, hits),
+        5 => repos_page(g, v, s, body, hits),
+        _ => build_page(g, v, s, body, hits),
     }
     footer(g, v, s, ox, w, h, info, hits);
 }
@@ -1198,92 +1285,6 @@ fn switch(g: &Gfx, x: f32, cy: f32, on: bool) {
     g.circle(if on { x + 22.0 } else { x + 8.0 }, cy, 6.0, rgb(0xffffff, 1.0));
 }
 
-fn settings(g: &Gfx, v: &View, s: &Snapshot, c: &Config, body: Rect, hits: &mut Vec<Hit>) {
-    let rh = 20.0;
-    let colw = (body.w - 24.0) / 2.0;
-    let lx = body.x;
-    let rx = lx + colw + 24.0;
-    let toggles: [(&str, bool, Act); 6] = [
-        ("Запуск вместе с Windows", v.autostart, Act::Autostart),
-        ("Раскрываться при событиях", c.peek, Act::Peek),
-        ("Прятать в полноэкранном", c.hide_fullscreen, Act::HideFs),
-        ("Цветная подсветка", c.glow, Act::Glow),
-        ("Живой остров", c.island, Act::Island),
-        ("Камера и микрофон", c.privacy, Act::Privacy),
-    ];
-    for (i, (label, on, act)) in toggles.into_iter().enumerate() {
-        let y = body.y + i as f32 * rh;
-        let row = Rect::new(lx - 8.0, y, colw + 8.0, rh - 1.0);
-        row_bg(g, v, row);
-        g.text(label, Font::Body, Rect::new(lx, y, colw - 40.0, rh - 1.0), rgb(WHITE, 1.0));
-        switch(g, lx + colw - 34.0, y + (rh - 1.0) / 2.0, on);
-        hits.push(Hit { r: row, act });
-    }
-    let label_of = |list: &[(&str, &'static str)], key: &str| list.iter().find(|(k, _)| *k == key).map(|(_, l)| l.to_string()).unwrap_or_else(|| key.to_string());
-    let monitor = if c.monitor == 0 || c.monitor as usize >= v.monitors { "основной".to_string() } else { format!("экран {}", c.monitor + 1) };
-    let poll = match c.poll_seconds {
-        n if n < 60 => format!("{n} с"),
-        n => format!("{} мин", n / 60),
-    };
-    let org = if s.org.is_empty() { "—".to_string() } else { s.org.clone() };
-    let anchor = match c.anchor.as_str() {
-        "left" => "слева",
-        "right" => "справа",
-        _ => "по центру",
-    };
-    let hooks = if v.ex.hooks_ok { "подключены" } else { "подключить" };
-    let cycles: [(&str, String, Act, f32, f32); 8] = [
-        ("Экран", monitor, Act::Monitor, lx, body.y + 6.0 * rh),
-        ("Положение", anchor.to_string(), Act::Anchor, lx, body.y + 7.0 * rh),
-        ("Проверять каждые", poll, Act::Poll, rx, body.y),
-        ("Организация", org, Act::Org, rx, body.y + rh),
-        ("Ушко слева", label_of(&LEFTS, &c.left), Act::LeftMode, rx, body.y + 2.0 * rh),
-        ("Ушко справа", label_of(&RIGHTS, &c.right), Act::RightMode, rx, body.y + 3.0 * rh),
-        ("Сессии Claude", hooks.to_string(), Act::Hooks, rx, body.y + 4.0 * rh),
-        ("", String::new(), Act::Info(String::new()), -1000.0, 0.0),
-    ];
-    for (label, value, act, x, y) in cycles {
-        if label.is_empty() {
-            continue;
-        }
-        let row = Rect::new(x - 8.0, y, colw + 8.0, rh - 1.0);
-        let hov = row_bg(g, v, row);
-        g.text(label, Font::Body, Rect::new(x, y, colw * 0.5, rh - 1.0), rgb(WHITE, 1.0));
-        let val = format!("‹ {value} ›");
-        g.text(&val, Font::SmallR, Rect::new(x + colw * 0.4, y, colw * 0.6 - 4.0, rh - 1.0), if hov { rgb(WHITE, 1.0) } else { rgb(GRAY, 1.0) });
-        hits.push(Hit { r: row, act });
-    }
-
-    // Репозитории фишками: включённые подсвечены; ни одной — берутся свежие сами.
-    let mut y = body.y + 5.0 * rh + 2.0;
-    let auto = c.repos.is_empty();
-    g.text(if auto { "Репозитории · сами, свежие" } else { "Репозитории" }, Font::Small, Rect::new(rx, y, colw, 18.0), rgb(GRAY, 1.0));
-    y += 20.0;
-    let mut x = rx;
-    for name in s.org_repos.iter().take(8) {
-        let on = if auto { s.tracked.contains(name) } else { c.repos.contains(name) };
-        let cw = g.measure(name, Font::Small) + (if on { 30.0 } else { 18.0 });
-        if x + cw > rx + colw {
-            x = rx;
-            y += 24.0;
-        }
-        if y + 20.0 > body.y + body.h + 4.0 {
-            break;
-        }
-        let chip = Rect::new(x, y, cw, 20.0);
-        let hov = chip.contains(v.mouse);
-        g.rrect(chip, 10.0, if on { rgb(0x238636, if hov { 0.75 } else { 0.55 }) } else { rgb(0xffffff, if hov { 0.14 } else { 0.08 }) });
-        let mut tx = x + 9.0;
-        if on {
-            g.polyline(&[(tx, y + 10.0), (tx + 3.0, y + 13.0), (tx + 9.0, y + 7.0)], rgb(WHITE, 1.0), 1.5);
-            tx += 13.0;
-        }
-        g.text(name, Font::Small, Rect::new(tx, y, cw - (tx - x) - 6.0, 20.0), if on { rgb(WHITE, 1.0) } else { rgb(GRAY, 1.0) });
-        hits.push(Hit { r: chip, act: Act::Repo(name.clone()) });
-        x += cw + 6.0;
-    }
-}
-
 fn chip(g: &Gfx, v: &View, r: Rect, label: &str, on: bool) -> bool {
     let hov = r.contains(v.mouse);
     g.rrect(r, r.h / 2.0, if on { rgb(0xd97757, if hov { 0.6 } else { 0.45 }) } else { rgb(0xffffff, if hov { 0.14 } else { 0.07 }) });
@@ -1720,23 +1721,9 @@ fn footer(g: &Gfx, v: &View, s: &Snapshot, ox: f32, w: f32, h: f32, info: Option
     g.text(glyph, Font::Icon, gear, if hov || v.settings { rgb(WHITE, 1.0) } else { rgb(GRAY, 1.0) });
     hits.push(Hit { r: gear, act: Act::Settings });
 
-    if v.settings {
-        let mut x = ox + P - 8.0;
-        for (label, act) in [("Обновить сейчас", Act::Refresh), ("Закрыть программу", Act::Quit)] {
-            let bw = g.measure(label, Font::Small) + 16.0;
-            let r = Rect::new(x, fy - 11.0, bw, 22.0);
-            let hov = r.contains(v.mouse);
-            g.rrect(r, 11.0, rgb(0xffffff, if hov { 0.12 } else { 0.05 }));
-            g.text(label, Font::SmallC, r, if hov { rgb(WHITE, 1.0) } else { rgb(GRAY, 1.0) });
-            hits.push(Hit { r, act });
-            x += bw + 8.0;
-        }
-        return;
-    }
-
-    if v.mode != Mode::Ci {
+    if v.settings || v.mode != Mode::Ci {
         let mut text_w = w - 2.0 * P - 40.0;
-        if v.mode == Mode::Sys {
+        if v.mode == Mode::Sys && !v.settings {
             let label = "Спросить Claude";
             let bw = g.measure(label, Font::Small) + 22.0;
             let r = Rect::new(right - 22.0 - 10.0 - bw, fy - 11.0, bw, 22.0);
@@ -1783,11 +1770,12 @@ fn rate(bps: f64) -> String {
 }
 
 /// Вкладки слева: значки режимов, у некоторых — бейдж (ждут сессии, лежит адрес, открытые задачи).
-fn rail(g: &Gfx, v: &View, ox: f32, h: f32, hits: &mut Vec<Hit>) {
+fn rail(g: &Gfx, v: &View, c: &Config, ox: f32, h: f32, hits: &mut Vec<Hit>) {
     let x = ox + 8.0;
     let mut y = 12.0;
-    let step = ((h - 24.0) / TABS.len() as f32).min(32.0);
-    for (mode, glyph, _) in TABS {
+    let tabs: Vec<_> = TABS.iter().filter(|t| c.tab_on(t.1)).collect();
+    let step = ((h - 24.0) / tabs.len().max(1) as f32).min(32.0);
+    for &&(mode, _, glyph, _) in &tabs {
         let r = Rect::new(x, y, 30.0, 28.0);
         let on = v.mode == mode && !v.settings;
         let hov = r.contains(v.mouse);
@@ -2272,4 +2260,12 @@ fn apps_view(g: &mut Gfx, v: &View, body: Rect, hits: &mut Vec<Hit>) -> Option<S
         pill(g, v, Rect::new(body.x + body.w - bw, body.y + body.h - 22.0, bw, 24.0), &label, 0x238636, hits, Act::AppsLaunch);
     }
     Some("щелчок — убрать или вернуть программу · серая галочка — уже открыта".into())
+}
+
+/// «Инструменты»: порты, пипетка, свои плитки.
+fn dev_view(g: &mut Gfx, v: &View, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>) -> Option<String> {
+    let _ = (v, hits);
+    panel_title(g, ox, w, "Инструменты", "", "");
+    empty(g, Rect::new(ox + P, 48.0, w - 2.0 * P, h - 88.0), "скоро здесь");
+    None
 }

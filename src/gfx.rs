@@ -892,6 +892,22 @@ impl Gfx {
         unsafe { self.rt.DrawText(&wide(s), self.font(f), &r.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) }
     }
 
+    /// Текст с переносом по словам, сверху вниз; выравнивание — как у шрифта.
+    pub fn text_wrap(&self, s: &str, f: Font, r: Rect, c: Col) {
+        if s.is_empty() || r.w <= 0.0 {
+            return;
+        }
+        self.color(c);
+        unsafe {
+            let Ok(layout) = self.dw.CreateTextLayout(&wide(s), self.font(f), r.w, r.h) else { return };
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            self.rt.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.rt.DrawTextLayout(v2(r.x, r.y), &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
     pub fn measure(&self, s: &str, f: Font) -> f32 {
         unsafe {
             let Ok(layout) = self.dw.CreateTextLayout(&wide(s), self.font(f), 4096.0, 64.0) else { return 0.0 };

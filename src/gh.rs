@@ -424,6 +424,10 @@ impl Worker {
 
     fn cycle(&mut self) -> bool {
         self.cfg = self.sh.cfg.lock().unwrap().clone();
+        // Вкладка CI/CD выключена — GitHub не трогаем вовсе: ни токена, ни запросов.
+        if !self.cfg.github() {
+            return false;
+        }
         if self.http.is_none() {
             self.http = Http::new();
         }

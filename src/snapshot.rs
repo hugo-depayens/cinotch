@@ -159,7 +159,7 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
     g.dpi = 192.0;
     let scale = 2.0;
     // (файл, раскрыта, режим, страница, настройки)
-    let scenes: [(&str, f32, Mode, usize, bool); 19] = [
+    let scenes: Vec<(&str, f32, Mode, usize, bool)> = vec![
         ("collapsed", 0.0, Mode::Ci, 0, false),
         ("ci", 1.0, Mode::Ci, 0, false),
         ("build", 1.0, Mode::Ci, 3, false),
@@ -179,10 +179,37 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
         ("apps", 1.0, Mode::Pocket, 0, false),
         ("island", 0.0, Mode::Ci, 0, false),
         ("island-claude", 0.0, Mode::Ci, 0, false),
+        ("calm", 0.0, Mode::Media, 0, false),
+        ("settings-tabs", 1.0, Mode::Ci, 0, true),
+        ("settings-github", 1.0, Mode::Ci, 0, true),
+        ("settings-claude", 1.0, Mode::Ci, 0, true),
+        ("settings-keys", 1.0, Mode::Ci, 0, true),
+        ("settings-app", 1.0, Mode::Ci, 0, true),
+        ("setup-1", 1.0, Mode::Ci, 0, false),
+        ("setup-2", 1.0, Mode::Ci, 0, false),
+        ("setup-3", 1.0, Mode::Ci, 0, false),
     ];
     for (name, x, mode, page, settings) in scenes {
         let eh = ui::panel_h(mode);
-        let ex = extra(name, now());
+        let mut ex = extra(name, now());
+        let mut c = c.clone();
+        ex.keys = vec!["Ctrl+Shift+C".into(), "Ctrl+Shift+T".into(), "Ctrl+Alt+M".into(), "Ctrl+Alt+P".into()];
+        if let Some(i) = ["settings", "settings-tabs", "settings-github", "settings-claude", "settings-keys", "settings-app"].iter().position(|n| *n == name) {
+            ex.set_tab = i;
+        }
+        if let Some(step) = name.strip_prefix("setup-").and_then(|n| n.parse::<usize>().ok()) {
+            ex.setup = Some(step - 1);
+            if step == 3 {
+                c.tabs = ["pocket", "sys", "media", "dev"].iter().map(|s| s.to_string()).collect();
+            }
+        }
+        if name == "settings-keys" {
+            ex.capture = Some(2);
+        }
+        if name == "calm" || name == "settings-tabs" {
+            c.tabs.retain(|t| t != "ci" && t != "pulse");
+        }
+        let m = if name == "calm" { Media { title: String::new(), ..m.clone() } } else { m.clone() };
         let (wd, hd) = ui::size(x, true, ui::panel_w(mode), eh, ex.isl);
         let pocket = (mode == Mode::Drop).then(|| DropView { names: "отчёт-ноябрь.pdf и ещё 2".into(), stage: DropStage::Hover, cx: wd / 2.0 + 70.0, cy: 60.0 });
         let (wp, hp) = ((wd * scale).ceil() as i32 + 1, (hd * scale).ceil() as i32 + 1);
@@ -212,6 +239,7 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
         g.ensure_dib(wp, hp)?;
         g.begin(wp, hp)?;
         ui::draw(&mut g, &v, &s, &c, &m, &t, &a);
+        let _ = &m;
         g.end()?;
         g.save_png(&dir.join(format!("{name}.png")), wp, hp)?;
     }
