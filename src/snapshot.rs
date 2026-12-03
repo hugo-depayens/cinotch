@@ -188,6 +188,9 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
         ("setup-1", 1.0, Mode::Ci, 0, false),
         ("setup-2", 1.0, Mode::Ci, 0, false),
         ("setup-3", 1.0, Mode::Ci, 0, false),
+        ("edge", 0.0, Mode::Ci, 0, false),
+        ("edge-open", 1.0, Mode::Ci, 0, false),
+        ("edge-island", 0.0, Mode::Ci, 0, false),
     ];
     for (name, x, mode, page, settings) in scenes {
         let eh = ui::panel_h(mode);
@@ -210,7 +213,10 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
             c.tabs.retain(|t| t != "ci" && t != "pulse");
         }
         let m = if name == "calm" { Media { title: String::new(), ..m.clone() } } else { m.clone() };
-        let (wd, hd) = ui::size(x, true, ui::panel_w(mode), eh, ex.isl);
+        if name.starts_with("edge") {
+            c.anchor = if name == "edge-open" { "edge-right".into() } else { "edge-left".into() };
+        }
+        let (wd, hd) = if c.edge() { ui::size_edge(x, ui::panel_w(mode), eh, ex.isl) } else { ui::size(x, true, ui::panel_w(mode), eh, ex.isl) };
         let pocket = (mode == Mode::Drop).then(|| DropView { names: "отчёт-ноябрь.pdf и ещё 2".into(), stage: DropStage::Hover, cx: wd / 2.0 + 70.0, cy: 60.0 });
         let (wp, hp) = ((wd * scale).ceil() as i32 + 1, (hd * scale).ceil() as i32 + 1);
         let v = View {
@@ -312,7 +318,7 @@ fn extra(name: &str, now: i64) -> ui::Extra {
                 .map(|(i, n)| ui::AppView { key: n.to_lowercase(), name: n.to_string(), on: i != 4 && i != 7, running: false })
                 .collect();
         }
-        "island" => {
+        "island" | "edge-island" => {
             ex.isl = 1.0;
             ex.island = Some(ui::IslandView { icon: "\u{E767}".into(), color: 0x58a6ff, title: "Громкость".into(), bar: Some(0.45), value: "45".into(), ..Default::default() });
         }

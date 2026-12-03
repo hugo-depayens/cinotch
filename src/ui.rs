@@ -350,6 +350,15 @@ pub fn has_sides(c: &Config) -> bool {
     c.left != "off" || c.right != "off"
 }
 
+/// Сбоку экрана свёрнутая чёлка — вертикальная «таблетка».
+pub const EDGE_W: f32 = 30.0;
+pub const EDGE_H: f32 = 104.0;
+
+/// Размер у края экрана (DIP): таблетка → остров → панель.
+pub fn size_edge(x: f32, ew: f32, eh: f32, isl: f32) -> (f32, f32) {
+    (lerp(lerp(EDGE_W, IW, isl), ew, x), lerp(lerp(EDGE_H, IH, isl), eh, x))
+}
+
 /// Размер всей чёлки вместе с ушками (DIP).
 pub fn size(x: f32, sides: bool, ew: f32, eh: f32, isl: f32) -> (f32, f32) {
     let side = if sides { 2.0 * SIDE } else { 0.0 };
@@ -417,20 +426,12 @@ fn state_text(r: &Run, now: i64) -> String {
     }
 }
 
+/// Цвет подсветки: по вкладке, «острову», состоянию CI или музыке.
 #[allow(clippy::too_many_arguments)]
-pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Telemetry, a: &Ask) -> Vec<Hit> {
-    let mut hits = Vec::new();
-    let x = v.x;
-    let e = ear(x);
-    let base = if has_sides(c) { SIDE } else { 0.0 };
-    let isl = v.ex.isl;
-    let (w, h) = (lerp(lerp(CW, IW, isl), v.ew, x), lerp(lerp(CH, IH, isl), v.eh, x));
-    let rb = lerp(15.0, 26.0, x.clamp(0.0, 1.0));
+fn tint(v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Telemetry, art_col: Option<Col>, x: f32, isl: f32) -> Col {
     let state = overall(&s.runs);
-    let art_key = format!("media:{}", m.art_rev);
-    let art_col = if m.present { g.art_avg(&art_key, m.art.as_ref()) } else { None };
     let calm_col = art_col.filter(|_| m.playing).unwrap_or(rgb(0x58a6ff, 1.0));
-    let col = match v.mode {
+    match v.mode {
         _ if x > 0.2 && (v.settings || v.ex.setup.is_some()) => rgb(0x58a6ff, 1.0),
         Mode::Dev if x > 0.2 => rgb(0xa371f7, 1.0),
         Mode::Media if x > 0.2 => art_col.unwrap_or(rgb(0x8957e5, 1.0)),
@@ -443,7 +444,25 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
         _ if isl > 0.3 && x < 0.2 => v.ex.island.as_ref().map(|i| rgb(i.color, 1.0)).unwrap_or(state_color(state)),
         _ if !c.github() => calm_col,
         _ => state_color(state),
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Telemetry, a: &Ask) -> Vec<Hit> {
+    if c.edge() {
+        return draw_edge(g, v, s, c, m, t, a);
+    }
+    let mut hits = Vec::new();
+    let x = v.x;
+    let e = ear(x);
+    let base = if has_sides(c) { SIDE } else { 0.0 };
+    let isl = v.ex.isl;
+    let (w, h) = (lerp(lerp(CW, IW, isl), v.ew, x), lerp(lerp(CH, IH, isl), v.eh, x));
+    let rb = lerp(15.0, 26.0, x.clamp(0.0, 1.0));
+    let state = overall(&s.runs);
+    let art_key = format!("media:{}", m.art_rev);
+    let art_col = if m.present { g.art_avg(&art_key, m.art.as_ref()) } else { None };
+    let col = tint(v, s, c, m, t, art_col, x, isl);
 
     g.fade = 1.0;
     g.translate(v.dx, 0.0);
@@ -559,6 +578,98 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
         }
     }
     hits
+}
+
+/// Чёлка у левого или правого края экрана: плоская сторона прижата к краю, ушек нет.
+#[allow(clippy::too_many_arguments)]
+fn draw_edge(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Telemetry, a: &Ask) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let (x, isl) = (v.x, v.ex.isl);
+    let left = c.anchor == "edge-left";
+    let (w, h) = size_edge(x, v.ew, v.eh, isl);
+    let rad = lerp(lerp(15.0, 18.0, isl), 22.0, x.clamp(0.0, 1.0));
+    // Скругляем только внутреннюю сторону: внешние углы уходят за край окна.
+    let outer = if left { Rect::new(-rad, 0.0, w + rad, h) } else { Rect::new(0.0, 0.0, w + rad, h) };
+    let Ok(shape) = g.rrect_geo(outer, rad) else { return hits };
+    let art_key = format!("media:{}", m.art_rev);
+    let art_col = if m.present { g.art_avg(&art_key, m.art.as_ref()) } else { None };
+    let col = tint(v, s, c, m, t, art_col, x, isl);
+    let state = overall(&s.runs);
+    g.fill_any(&shape, rgb(0x0b0b0d, 1.0));
+    if c.glow && (s.loaded || !c.github() || v.mode != Mode::Ci) {
+        let pulse = if state == RunState::Running && v.mode == Mode::Ci && c.github() { 0.7 + 0.3 * (v.t * 3.0).sin() } else { 1.0 };
+        let k = lerp(0.28, 0.5, x.clamp(0.0, 1.0)) * pulse;
+        g.glow_any(&shape, col.a(k), h * lerp(0.35, 0.55, x.clamp(0.0, 1.0)), h);
+    }
+    g.stroke_any(&shape, rgb(0xffffff, 0.06), 1.0);
+
+    let ca = 1.0 - smooth(0.0, 0.35, x);
+    if ca > 0.01 {
+        let (cf, ifade) = (1.0 - smooth(0.0, 0.5, isl), smooth(0.5, 1.0, isl));
+        if cf > 0.01 {
+            g.fade = ca * cf;
+            edge_pill(g, v, s, c, m, w, h);
+        }
+        if ifade > 0.01 {
+            if let Some(i) = &v.ex.island {
+                g.fade = ca * ifade;
+                island_view(g, v, i, 0.0, w, h);
+            }
+        }
+        if x < 0.3 {
+            hits.push(Hit { r: Rect::new(0.0, 0.0, w, h), act: if isl > 0.5 { Act::IslandClick } else { Act::Expand } });
+        }
+    }
+    let ea = smooth(0.45, 1.0, x);
+    if ea > 0.01 {
+        g.fade = ea;
+        g.clip(Rect::new(0.0, 0.0, w, h));
+        // Содержимое выезжает от края вслед за раскрытием.
+        let dx = (1.0 - ea) * if left { -12.0 } else { 12.0 };
+        g.translate(dx, 0.0);
+        let mut eh = Vec::new();
+        expanded(g, v, s, c, m, t, a, 0.0, w, h, &mut eh);
+        g.untranslate();
+        g.unclip();
+        if ea > 0.6 {
+            hits.extend(eh);
+        }
+    }
+    g.fade = 1.0;
+    hits
+}
+
+/// Свёрнутая чёлка у края: точка состояния, часы столбиком, музыка, камера и микрофон.
+fn edge_pill(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, w: f32, h: f32) {
+    let cx = w / 2.0;
+    let run = headline(&s.runs).filter(|_| c.github());
+    let dot = match run {
+        Some(r) => state_color(r.state),
+        None if m.playing => rgb(0x30d158, 1.0),
+        None => rgb(0x58a6ff, 1.0),
+    };
+    if run.is_some_and(|r| r.state.active()) {
+        let ph = (v.t % 1.4) / 1.4;
+        g.circle(cx, 16.0, 4.0 + 6.0 * ph, dot.a(0.45 * (1.0 - ph)));
+    }
+    g.circle(cx, 16.0, 4.0, dot);
+    let n = v.now + v.tz;
+    let (hh, mm) = (n.rem_euclid(86400) / 3600, n.rem_euclid(86400) % 3600 / 60);
+    g.text(&format!("{hh:02}"), Font::BoldC, Rect::new(0.0, 30.0, w, 20.0), rgb(WHITE, 1.0));
+    g.text(&format!("{mm:02}"), Font::BoldC, Rect::new(0.0, 48.0, w, 20.0), rgb(WHITE, 0.75));
+    if let Some(end) = v.ex.timer {
+        let left = (end - v.now).max(0);
+        g.text(&format!("{}′", (left + 59) / 60), Font::Micro, Rect::new(0.0, 70.0, w, 14.0), rgb(0xd29922, 1.0));
+    } else if m.present {
+        eq_bars(g, cx - 7.0, 84.0, 9.0, m.playing, v.t, rgb(0x30d158, if m.playing { 1.0 } else { 0.5 }));
+    }
+    let mut py = h - 7.0;
+    for (on, col) in [(v.ex.mic, 0xf0883e), (v.ex.camera, 0x3fb950)] {
+        if on {
+            g.circle(cx, py, 2.6, rgb(col, 1.0));
+            py -= 9.0;
+        }
+    }
 }
 
 /// Ушки: слева — что играет, справа — лимит Claude, температура, загрузка или время.

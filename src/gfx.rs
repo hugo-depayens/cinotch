@@ -398,9 +398,23 @@ impl Gfx {
 
     /// Вертикальная подсветка по любой фигуре (как `glow`).
     pub fn glow_any(&self, geo: &ID2D1Geometry, c: Col, y0: f32, y1: f32) {
-        if let Ok(p) = geo.cast::<ID2D1PathGeometry>() {
-            self.glow(&p, c, y0, y1);
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: 0.0 } },
+                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 } },
+            ];
+            let Ok(coll) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, y0), endPoint: v2(0.0, y1) };
+            if let Ok(b) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
+                b.SetOpacity(self.fade);
+                self.rt.FillGeometry(geo, &b, None::<&ID2D1Brush>);
+            }
         }
+    }
+
+    /// Скруглённый прямоугольник как фигура (для заливки, подсветки, обводки).
+    pub fn rrect_geo(&self, r: Rect, rad: f32) -> Result<ID2D1Geometry> {
+        unsafe { self.d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: rad, radiusY: rad })?.cast() }
     }
 
     pub fn notch(&self, x: f32, ear: f32, w: f32, h: f32, rb: f32) -> Result<ID2D1PathGeometry> {
@@ -422,22 +436,6 @@ impl Gfx {
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
             Ok(geo)
-        }
-    }
-
-    /// Подсветка снизу: прозрачно у y0 → цвет у y1.
-    pub fn glow(&self, geo: &ID2D1PathGeometry, c: Col, y0: f32, y1: f32) {
-        unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: 0.0 } },
-                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 } },
-            ];
-            let Ok(coll) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, y0), endPoint: v2(0.0, y1) };
-            if let Ok(b) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
-                b.SetOpacity(self.fade);
-                self.rt.FillGeometry(geo, &b, None::<&ID2D1Brush>);
-            }
         }
     }
 

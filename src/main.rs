@@ -439,13 +439,18 @@ impl App {
         let drop_mode = self.mode == Mode::Drop;
         let ew = ui::panel_w(self.mode);
         let eh = if drop_mode { ui::DH + self.reach } else { ui::panel_h(self.mode) };
-        let (wd, hd) = ui::size(self.x.max(0.0), ui::has_sides(&cfg), ew, eh, self.isl.clamp(0.0, 1.2));
+        let edge = cfg.edge();
+        let (wd, hd) = if edge {
+            ui::size_edge(self.x.max(0.0), ew, eh, self.isl.clamp(0.0, 1.2))
+        } else {
+            ui::size(self.x.max(0.0), ui::has_sides(&cfg), ew, eh, self.isl.clamp(0.0, 1.2))
+        };
         // «Кармашку» нужен запас по бокам (он съезжает за курсором) и снизу (ореол, ловящий курсор).
-        let margin = if drop_mode { ui::PULL } else { 0.0 };
-        let (wd, hd) = (wd + 2.0 * margin, hd + if drop_mode { 44.0 } else { 0.0 });
+        let margin = if drop_mode && !edge { ui::PULL } else { 0.0 };
+        let (wd, hd) = (wd + 2.0 * margin, hd + if drop_mode && !edge { 44.0 } else { 0.0 });
         let s = self.scale;
         let (wp, hp) = ((wd * s).ceil() as i32 + 1, (hd * s).ceil() as i32 + 1);
-        let dx = margin + self.pull;
+        let dx = if edge { 0.0 } else { margin + self.pull };
         let pocket = self.pocket.clone().map(|mut p| {
             p.cx = wd / 2.0 + self.cursor.0 - dx;
             p.cy = self.cursor.1;
@@ -492,13 +497,14 @@ impl App {
             log(&format!("end: {e}"));
         }
         self.hits = hits;
-        let (x, y) = self.position(wp, &cfg.anchor);
+        let (x, y) = self.position(wp, hp, &cfg);
         self.win = (x, y, wp, hp);
         self.g.present(self.hwnd, x, y, wp, hp);
     }
 
     /// Где окно: у верхнего края по центру, слева или справа; пока тянут — за курсором; после — доезжает.
-    fn position(&mut self, wp: i32, anchor: &str) -> (i32, i32) {
+    fn position(&mut self, wp: i32, hp: i32, cfg: &Config) -> (i32, i32) {
+        let anchor = cfg.anchor.as_str();
         let r = self.mon.rect;
         if let Some((gx, gy)) = self.moving {
             let mut pt = POINT::default();
@@ -510,10 +516,18 @@ impl App {
         let pad = (12.0 * self.scale) as i32;
         let x = match anchor {
             "left" => r.left + pad,
-            "right" => r.right - wp - pad,
+            "right" | "edge-right" => r.right - wp,
+            "edge-left" => r.left,
             _ => r.left + ((r.right - r.left) - wp) / 2,
         };
-        let y = r.top;
+        let x = if anchor == "right" { x - pad } else { x };
+        // У края: середина окна на высоте edge_y, но целиком на экране.
+        let y = if cfg.edge() {
+            let cy = r.top + (cfg.edge_y * (r.bottom - r.top) as f32) as i32;
+            (cy - hp / 2).clamp(r.top, (r.bottom - hp).max(r.top))
+        } else {
+            r.top
+        };
         if let Some((fx, fy, t)) = self.slide {
             let k = (t.elapsed().as_secs_f32() / 0.28).min(1.0);
             if k >= 1.0 {
@@ -1810,16 +1824,26 @@ impl App {
         let idx = mons.iter().position(|m| pt.x >= m.rect.left && pt.x < m.rect.right && pt.y >= m.rect.top && pt.y < m.rect.bottom).unwrap_or(0);
         if let Some(m) = mons.get(idx) {
             let third = (m.rect.right - m.rect.left) / 3;
-            let anchor = if pt.x < m.rect.left + third {
+            let near = (90.0 * m.dpi as f32 / 96.0) as i32;
+            let low = pt.y > m.rect.top + near;
+            let anchor = if low && pt.x < m.rect.left + near {
+                "edge-left"
+            } else if low && pt.x > m.rect.right - near {
+                "edge-right"
+            } else if pt.x < m.rect.left + third {
                 "left"
             } else if pt.x > m.rect.right - third {
                 "right"
             } else {
                 "center"
             };
+            let ey = ((pt.y - m.rect.top) as f32 / (m.rect.bottom - m.rect.top).max(1) as f32).clamp(0.08, 0.92);
             self.edit(|c| {
                 c.monitor = idx as u32;
                 c.anchor = anchor.into();
+                if anchor.starts_with("edge") {
+                    c.edge_y = ey;
+                }
             });
         }
         let (x, y, _, _) = self.win;
