@@ -2221,7 +2221,7 @@ fn pulse_view(g: &Gfx, v: &View, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>) -
 
 /// «Карман»: полка, задачи, прошлая сессия.
 fn pct(u: Option<f32>) -> String {
-    u.map(|u| if u >= 99.995 { "100%".into() } else { format!("{u:.2}%").replace('.', ",") }).unwrap_or("—".into())
+    u.map(|u| if u >= 99.995 { "100%".into() } else { let s = format!("{u:.2}%"); if crate::i18n::en() { s } else { s.replace('.', ",") } }).unwrap_or("—".into())
 }
 
 /// Подробности страницы статуса: каждый сервис, аптайм за 24 ч / 7 д / 30 д и полоска по дням.
