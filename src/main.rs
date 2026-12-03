@@ -18,6 +18,7 @@ mod osd;
 mod snapshot;
 mod pocket;
 mod sys;
+mod tools;
 mod tg;
 mod ui;
 mod util;
@@ -300,6 +301,15 @@ struct App {
     capture: Option<u8>,
     /// Вышла новая версия (номер).
     update: Option<String>,
+    /// «Инструменты»: вкладка, порты (и когда опрошены), «Стоп» ждёт подтверждения, пипетка, микрофон.
+    dev_tab: usize,
+    ports: Vec<tools::Port>,
+    ports_at: Option<Instant>,
+    port_confirm: Option<(u16, Instant)>,
+    colors: Vec<String>,
+    mic_muted: Option<bool>,
+    /// История буфера — только в памяти.
+    clips: Vec<(String, i64)>,
 }
 
 /// Что делает щелчок по «острову».
@@ -379,7 +389,7 @@ fn monitors() -> Vec<Mon> {
 }
 
 fn open_url(url: &str) {
-    if url.starts_with("https://") {
+    if url.starts_with("https://") || url.starts_with("http://localhost:") {
         unsafe {
             ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
         }
@@ -599,6 +609,13 @@ impl App {
             },
             perm_on: false,
             update: self.update.clone(),
+            dev_tab: self.dev_tab,
+            ports: self.ports.clone(),
+            port_confirm: self.port_confirm.filter(|(_, t)| t.elapsed() < Duration::from_secs(4)).map(|(p, _)| p),
+            colors: self.colors.clone(),
+            mic_muted: self.mic_muted,
+            clips: self.clips.clone(),
+            clip_on: self.cfg().clipboard,
         }
     }
 
@@ -863,7 +880,35 @@ impl App {
 
     /// Клавиши инструментов: микрофон вкл/выкл или пипетка.
     fn tool_key(&mut self, mic: bool) {
-        let _ = mic;
+        if mic {
+            self.mic_muted = tools::mic_toggle().or(tools::mic_muted());
+            let key = hotkey_label(&self.cfg().mic_hotkey);
+            let v = match self.mic_muted {
+                Some(true) => IslandView { icon: "\u{E720}".into(), color: 0xf85149, title: "Микрофон выключен".into(), sub: format!("{key} — включить"), ..Default::default() },
+                Some(false) => IslandView { icon: "\u{E720}".into(), color: 0x3fb950, title: "Микрофон включён".into(), sub: format!("{key} — выключить"), ..Default::default() },
+                None => IslandView { icon: "\u{E720}".into(), color: 0x8b949e, title: "Микрофона нет".into(), sub: "Windows не видит устройство записи".into(), ..Default::default() },
+            };
+            self.notify(v, 2.2, IslandAct::None);
+            return;
+        }
+        let Some((hex, (r, g, b))) = tools::pick_color() else { return };
+        copy_text(self.hwnd, &hex);
+        self.colors.retain(|c| *c != hex);
+        self.colors.insert(0, hex.clone());
+        self.colors.truncate(8);
+        let col = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+        self.notify(IslandView { icon: "\u{E790}".into(), color: col, title: format!("{hex} скопирован"), sub: format!("rgb({r}, {g}, {b})"), ..Default::default() }, 2.5, IslandAct::Mode(Mode::Dev));
+    }
+
+    /// Буфер обмена изменился: текст — в историю (кроме помеченного как секретный).
+    fn on_clipboard(&mut self) {
+        if !self.cfg().clipboard {
+            return;
+        }
+        let Some(text) = tools::clipboard_for_history(self.hwnd) else { return };
+        self.clips.retain(|(t, _)| *t != text);
+        self.clips.insert(0, (text, util::now()));
+        self.clips.truncate(20);
     }
 
     /// Мастер первого запуска: держим панель открытой на первом шаге.
@@ -909,7 +954,8 @@ impl App {
                     return;
                 }
                 Mode::Pocket => {
-                    self.pocket_tab = if fwd { (self.pocket_tab + 1) % 3 } else { (self.pocket_tab + 2) % 3 };
+                    let n = if self.cfg().clipboard { 4 } else { 3 };
+                    self.pocket_tab = if fwd { (self.pocket_tab + 1) % n } else { (self.pocket_tab + n - 1) % n };
                     if self.pocket_tab == 2 {
                         self.refresh_apps();
                     }
@@ -917,6 +963,10 @@ impl App {
                 }
                 Mode::Pulse if self.health_detail.is_some() => {
                     self.health_detail = None;
+                    return;
+                }
+                Mode::Dev => {
+                    self.dev_tab = if fwd { (self.dev_tab + 1) % 3 } else { (self.dev_tab + 2) % 3 };
                     return;
                 }
                 _ => {}
@@ -1167,6 +1217,10 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
+        if self.mode == Mode::Dev && self.target > 0.5 && self.dev_tab == 0 && self.ports_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+            self.ports = tools::ports();
+            self.ports_at = Some(now);
+        }
 
         if let Some(t) = self.hover_since {
             if self.inside && now - t >= Duration::from_millis(140) {
@@ -1605,8 +1659,19 @@ impl App {
                 }
             }
             Act::Updates => self.edit(|c| c.updates = !c.updates),
-            Act::Clipboard => self.edit(|c| c.clipboard = !c.clipboard),
-            Act::KeepAwake => self.edit(|c| c.keep_awake = !c.keep_awake),
+            Act::Clipboard => {
+                self.edit(|c| c.clipboard = !c.clipboard);
+                if !self.cfg().clipboard {
+                    self.clips.clear();
+                    if self.pocket_tab == 3 {
+                        self.pocket_tab = 0;
+                    }
+                }
+            }
+            Act::KeepAwake => {
+                self.edit(|c| c.keep_awake = !c.keep_awake);
+                tools::keep_awake(self.cfg().keep_awake);
+            }
             Act::ModelCycle => self.edit(|c| {
                 let i = ui::MODELS.iter().position(|(k, _)| *k == c.ask_model).map(|i| (i + 1) % ui::MODELS.len()).unwrap_or(0);
                 c.ask_model = ui::MODELS[i].0.to_string();
@@ -1646,6 +1711,47 @@ impl App {
                 self.slide = Some((x, y, Instant::now()));
             }
             Act::SetupLang(en) => self.edit(|c| c.lang = if en { "en".into() } else { "ru".into() }),
+            Act::DevTab(i) => {
+                self.dev_tab = i;
+                self.ports_at = None;
+            }
+            Act::PortOpen(p) => open_url(&format!("http://localhost:{p}/")),
+            Act::PortStop(i) => {
+                if let Some(p) = self.ports.get(i).cloned() {
+                    if self.port_confirm.is_some_and(|(q, t)| q == p.port && t.elapsed() < Duration::from_secs(4)) {
+                        self.port_confirm = None;
+                        let ok = tools::stop(&p);
+                        self.ports_at = None;
+                        let v = if ok {
+                            IslandView { icon: "\u{E71A}".into(), color: 0x3fb950, title: format!(":{} остановлен", p.port), sub: p.name.clone(), ..Default::default() }
+                        } else {
+                            IslandView { icon: "\u{E7BA}".into(), color: 0xd29922, title: format!(":{} не остановить", p.port), sub: "нет прав или программа уже закрылась".into(), ..Default::default() }
+                        };
+                        self.notify(v, 3.0, IslandAct::None);
+                    } else {
+                        self.port_confirm = Some((p.port, Instant::now()));
+                    }
+                }
+            }
+            Act::ColorCopy(i) => {
+                if let Some(hex) = self.colors.get(i).cloned() {
+                    copy_text(self.hwnd, &hex);
+                    self.notify(IslandView { icon: "\u{E8C8}".into(), color: u32::from_str_radix(&hex[1..], 16).unwrap_or(0x3fb950), title: format!("{hex} скопирован"), ..Default::default() }, 1.6, IslandAct::None);
+                }
+            }
+            Act::MicToggle => self.tool_key(true),
+            Act::ClipCopy(i) => {
+                if let Some((text, _)) = self.clips.get(i).cloned() {
+                    copy_text(self.hwnd, &text);
+                    self.notify(IslandView { icon: "\u{E8C8}".into(), color: 0x3fb950, title: "Скопировано".into(), sub: text.split_whitespace().collect::<Vec<_>>().join(" "), ..Default::default() }, 1.6, IslandAct::None);
+                }
+            }
+            Act::ClipDelete(i) => {
+                if i < self.clips.len() {
+                    self.clips.remove(i);
+                }
+            }
+            Act::ClipClear => self.clips.clear(),
             Act::SetupDone => {
                 self.edit(|c| c.setup_done = true);
                 self.setup = None;
@@ -2349,6 +2455,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        WM_CLIPBOARDUPDATE => {
+            app.on_clipboard();
+            if app.mode == Mode::Pocket && app.pocket_tab == 3 && app.target > 0.5 {
+                app.render();
+            }
+            LRESULT(0)
+        }
         osd::WM_APP_OSD => {
             let evs = std::mem::take(&mut *app.osd.queue.lock().unwrap());
             for e in evs {
@@ -2621,8 +2734,17 @@ fn main() {
             setup: None,
             capture: None,
             update: None,
+            dev_tab: 0,
+            ports: Vec::new(),
+            ports_at: None,
+            port_confirm: None,
+            colors: Vec::new(),
+            mic_muted: tools::mic_muted(),
+            clips: Vec::new(),
         });
         osd::register_power(hwnd.0 as isize);
+        tools::keep_awake(app.cfg().keep_awake);
+        let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
         // Прошлая сессия: если есть что открыть — предложим «островом».
         {
             let n = app.recorder.pending().len();

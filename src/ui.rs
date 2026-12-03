@@ -8,6 +8,7 @@ use std::cell::Cell;
 use crate::sys::{Claude, Telemetry};
 use crate::util::*;
 
+mod dev;
 mod settings;
 pub use settings::{DOCKS, SECTIONS};
 
@@ -158,6 +159,15 @@ pub struct Extra {
     pub perm_on: bool,
     /// Вышла новая версия.
     pub update: Option<String>,
+    /// «Инструменты»: вкладка, порты, порт ждёт подтверждения «Стоп», пипетка, микрофон (None — нет).
+    pub dev_tab: usize,
+    pub ports: Vec<crate::tools::Port>,
+    pub port_confirm: Option<u16>,
+    pub colors: Vec<String>,
+    pub mic_muted: Option<bool>,
+    /// История буфера: текст и когда скопирован; вкладка показана, если история включена.
+    pub clips: Vec<(String, i64)>,
+    pub clip_on: bool,
 }
 
 /// Панель вопросов к Claude выше остальных — ответам нужно место.
@@ -291,6 +301,14 @@ pub enum Act {
     /// Мастер: язык (true — English).
     SetupLang(bool),
     SetupDone,
+    DevTab(usize),
+    PortOpen(u16),
+    PortStop(usize),
+    ColorCopy(usize),
+    MicToggle,
+    ClipCopy(usize),
+    ClipDelete(usize),
+    ClipClear,
 }
 
 impl Act {
@@ -822,7 +840,7 @@ fn expanded(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
         return footer(g, v, s, ox, w, h, info, hits);
     }
     if v.mode == Mode::Dev {
-        let info = dev_view(g, v, ox, w, h, hits);
+        let info = dev::dev_view(g, v, c, ox, w, h, hits);
         return footer(g, v, s, ox, w, h, info, hits);
     }
     if !v.settings {
@@ -2223,9 +2241,13 @@ fn pocket_view(g: &mut Gfx, v: &View, ox: f32, w: f32, h: f32, hits: &mut Vec<Hi
         ("Полка".to_string(), 0usize),
         (if v.ex.pocket.open_tasks() > 0 { format!("Задачи · {}", v.ex.pocket.open_tasks()) } else { "Задачи".into() }, 1),
         ("Прошлая сессия".to_string(), 2),
+        ("Буфер".to_string(), 3),
     ];
     let mut x = ox + P;
     for (label, i) in tabs {
+        if i == 3 && !v.ex.clip_on {
+            continue;
+        }
         let tw = g.measure(&label, Font::Bold) + 22.0;
         let r = Rect::new(x, top + 2.0, tw, 24.0);
         let on = v.ex.pocket_tab == i;
@@ -2239,6 +2261,7 @@ fn pocket_view(g: &mut Gfx, v: &View, ox: f32, w: f32, h: f32, hits: &mut Vec<Hi
     match v.ex.pocket_tab {
         0 => shelf_view(g, v, body, hits),
         1 => tasks_view(g, v, body, hits),
+        3 => dev::clips_view(g, v, body, hits),
         _ => apps_view(g, v, body, hits),
     }
 }
@@ -2373,10 +2396,3 @@ fn apps_view(g: &mut Gfx, v: &View, body: Rect, hits: &mut Vec<Hit>) -> Option<S
     Some("щелчок — убрать или вернуть программу · серая галочка — уже открыта".into())
 }
 
-/// «Инструменты»: порты, пипетка, свои плитки.
-fn dev_view(g: &mut Gfx, v: &View, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>) -> Option<String> {
-    let _ = (v, hits);
-    panel_title(g, ox, w, "Инструменты", "", "");
-    empty(g, Rect::new(ox + P, 48.0, w - 2.0 * P, h - 88.0), "скоро здесь");
-    None
-}

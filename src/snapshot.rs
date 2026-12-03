@@ -191,6 +191,9 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
         ("edge", 0.0, Mode::Ci, 0, false),
         ("edge-open", 1.0, Mode::Ci, 0, false),
         ("edge-island", 0.0, Mode::Ci, 0, false),
+        ("dev", 1.0, Mode::Dev, 0, false),
+        ("colors", 1.0, Mode::Dev, 0, false),
+        ("clips", 1.0, Mode::Pocket, 0, false),
     ];
     for (name, x, mode, page, settings) in scenes {
         let eh = ui::panel_h(mode);
@@ -260,7 +263,33 @@ fn extra(name: &str, now: i64) -> ui::Extra {
     ex.net = Some((2_400_000.0, 180_000.0));
     ex.net_hist = (0..30).map(|i| 25.0 + 20.0 * ((i as f32) * 0.7).sin().abs() + (i * 13 % 17) as f32).collect();
     ex.battery = Some((76, true));
+    ex.mic_muted = Some(false);
+    ex.clip_on = true;
+    ex.keys = vec!["Ctrl+Shift+C".into(), "Ctrl+Shift+T".into(), "Ctrl+Alt+M".into(), "Ctrl+Alt+P".into()];
     match name {
+        "dev" => {
+            use crate::tools::Port;
+            ex.ports = vec![
+                Port { port: 3000, pid: 1, name: "node.exe".into(), local: true },
+                Port { port: 5173, pid: 2, name: "node.exe".into(), local: true },
+                Port { port: 8000, pid: 3, name: "python.exe".into(), local: false },
+                Port { port: 5432, pid: 4, name: "postgres.exe".into(), local: true },
+            ];
+            ex.port_confirm = Some(8000);
+        }
+        "colors" => {
+            ex.dev_tab = 1;
+            ex.colors = ["#D97757", "#58A6FF", "#3FB950", "#F0F3F6", "#0B0B0D", "#A371F7"].iter().map(|s| s.to_string()).collect();
+        }
+        "clips" => {
+            ex.pocket_tab = 3;
+            ex.clips = vec![
+                ("https://example.com/docs/getting-started".into(), now - 30),
+                ("cargo build --release".into(), now - 300),
+                ("Встреча перенесена на четверг, 15:00".into(), now - 1500),
+                ("#58A6FF".into(), now - 4000),
+            ];
+        }
         "sessions" => {
             ex.sessions = vec![
                 ui::SessView { project: "api".into(), state: 1, message: "Разрешить запуск cargo test?".into(), since: now - 40 },
