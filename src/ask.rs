@@ -290,7 +290,7 @@ impl AskShared {
     }
 
     fn read(&self, stdout: impl std::io::Read) {
-        let mut last_post = Instant::now() - Duration::from_secs(1);
+        let mut last_post = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };

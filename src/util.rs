@@ -81,12 +81,16 @@ pub fn clock(unix: i64, now: i64, off: i64) -> String {
 
 /// 18.42 → «18,4».
 pub fn dec1(x: f64) -> String {
-    format!("{x:.1}").replace('.', ",")
+    let s = format!("{x:.1}");
+    if crate::i18n::en() { s } else { s.replace('.', ",") }
 }
 
 pub const MONTHS: [&str; 12] = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
 
 pub fn plural<'a>(n: i64, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    if crate::i18n::en() {
+        return if n.abs() == 1 { one } else { many };
+    }
     let (n10, n100) = (n.abs() % 10, n.abs() % 100);
     if n10 == 1 && n100 != 11 {
         one

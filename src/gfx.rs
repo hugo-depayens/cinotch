@@ -887,7 +887,8 @@ impl Gfx {
             return;
         }
         self.color(c);
-        unsafe { self.rt.DrawText(&wide(s), self.font(f), &r.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) }
+        let s = crate::i18n::tr(s);
+        unsafe { self.rt.DrawText(&wide(&s), self.font(f), &r.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) }
     }
 
     /// Текст с переносом по словам, сверху вниз; выравнивание — как у шрифта.
@@ -896,8 +897,9 @@ impl Gfx {
             return;
         }
         self.color(c);
+        let s = crate::i18n::tr(s);
         unsafe {
-            let Ok(layout) = self.dw.CreateTextLayout(&wide(s), self.font(f), r.w, r.h) else { return };
+            let Ok(layout) = self.dw.CreateTextLayout(&wide(&s), self.font(f), r.w, r.h) else { return };
             let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             self.rt.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -907,8 +909,9 @@ impl Gfx {
     }
 
     pub fn measure(&self, s: &str, f: Font) -> f32 {
+        let s = crate::i18n::tr(s);
         unsafe {
-            let Ok(layout) = self.dw.CreateTextLayout(&wide(s), self.font(f), 4096.0, 64.0) else { return 0.0 };
+            let Ok(layout) = self.dw.CreateTextLayout(&wide(&s), self.font(f), 4096.0, 64.0) else { return 0.0 };
             let mut m = DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut m).is_ok() {
                 m.widthIncludingTrailingWhitespace

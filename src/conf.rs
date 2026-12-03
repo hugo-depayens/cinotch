@@ -148,6 +148,13 @@ pub fn path() -> PathBuf {
 }
 
 /// Настройки и признак первого запуска.
+/// Only the language, without creating the file: for the fast hook modes and startup.
+pub fn lang_en() -> bool {
+    let Ok(bytes) = std::fs::read(path()) else { return false };
+    let text = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    serde_json::from_slice::<Value>(text).ok().and_then(|v| v["lang"].as_str().map(|l| l.trim() == "en")).unwrap_or(false)
+}
+
 pub fn load() -> (Config, bool) {
     let Ok(bytes) = std::fs::read(path()) else {
         let c = Config::default();

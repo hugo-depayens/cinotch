@@ -120,7 +120,7 @@ fn run(st: Arc<Mutex<Media>>, rx: Receiver<Cmd>, hwnd: isize) {
         }
     };
     let mut last_key = String::new();
-    let mut last_props = Instant::now() - Duration::from_secs(10);
+    let mut last_props = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
     let mut rev = 0u64;
     loop {
         let session = mgr.GetCurrentSession().ok();
@@ -141,7 +141,7 @@ fn run(st: Arc<Mutex<Media>>, rx: Receiver<Cmd>, hwnd: isize) {
                             s.TryChangePlaybackPositionAsync(start + (sec * 1e7) as i64).and_then(|o| o.join())
                         }
                     };
-                    last_props = Instant::now() - Duration::from_secs(10);
+                    last_props = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return,

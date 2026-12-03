@@ -9,6 +9,7 @@ mod edit;
 mod gfx;
 mod gh;
 mod http;
+mod i18n;
 mod ask;
 mod install;
 mod md;
@@ -437,6 +438,7 @@ impl App {
     fn edit(&self, f: impl FnOnce(&mut Config)) {
         let mut c = self.sh.cfg.lock().unwrap();
         f(&mut c);
+        i18n::set_en(c.en());
         conf::save(&c);
     }
 
@@ -2232,7 +2234,7 @@ impl App {
     fn menu(&mut self) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            let wide = |t: &str| util::wide_z(t);
+            let wide = |t: &str| util::wide_z(&i18n::tr(t));
             // Таймер: 5–60 минут; идёт — можно остановить.
             if let Ok(tm) = CreatePopupMenu() {
                 for (id, m) in [(101usize, 5), (102, 10), (103, 15), (104, 25), (105, 45), (106, 60)] {
@@ -2241,9 +2243,9 @@ impl App {
                 }
                 if self.timer.is_some() {
                     let _ = AppendMenuW(tm, MF_SEPARATOR, 0, PCWSTR::null());
-                    let _ = AppendMenuW(tm, MF_STRING, 110, w!("Остановить"));
+                    let _ = AppendMenuW(tm, MF_STRING, 110, PCWSTR(wide("Остановить").as_ptr()));
                 }
-                let _ = AppendMenuW(menu, MF_POPUP, tm.0 as usize, w!("Таймер"));
+                let _ = AppendMenuW(menu, MF_POPUP, tm.0 as usize, PCWSTR(wide("Таймер").as_ptr()));
             }
             // Где стоит чёлка: у верхнего края слева, по центру, справа; и на каком экране.
             if let Ok(pm) = CreatePopupMenu() {
@@ -2261,14 +2263,14 @@ impl App {
                         let _ = AppendMenuW(pm, if k == cur { MF_STRING | MF_CHECKED } else { MF_STRING }, 130 + k, PCWSTR(t.as_ptr()));
                     }
                 }
-                let _ = AppendMenuW(menu, MF_POPUP, pm.0 as usize, w!("Положение"));
+                let _ = AppendMenuW(menu, MF_POPUP, pm.0 as usize, PCWSTR(wide("Положение").as_ptr()));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, 1, w!("Обновить сейчас"));
-            let _ = AppendMenuW(menu, MF_STRING, 2, w!("Настройки"));
-            let _ = AppendMenuW(menu, MF_STRING, 3, w!("Файл настроек"));
+            let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(wide("Обновить сейчас").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(wide("Настройки").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(wide("Файл настроек").as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, 4, w!("Выход"));
+            let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(wide("Выход").as_ptr()));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(self.hwnd);
@@ -2738,6 +2740,7 @@ fn close_running() {
 }
 
 fn main() {
+    i18n::set_en(conf::lang_en());
     if std::env::args().any(|a| a == "--statusline") {
         sys::statusline();
         return;
@@ -2788,6 +2791,8 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
         let dir = args.get(i + 1).map(std::path::PathBuf::from).unwrap_or_else(|| "docs".into());
+        // Снимки для README: язык задаётся флагом, а не настройками этого компьютера.
+        i18n::set_en(args.windows(2).any(|w| w[0] == "--lang" && w[1] == "en"));
         if let Err(e) = snapshot::render_all(&dir) {
             log(&format!("snapshot: {e}"));
         }

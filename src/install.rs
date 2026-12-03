@@ -100,7 +100,7 @@ impl SpawnHidden for std::process::Command {
 }
 
 pub fn message(text: &str, ask: bool) -> bool {
-    let t = wide_z(text);
+    let t = wide_z(&crate::i18n::tr(text));
     unsafe {
         let style = if ask { MB_YESNO | MB_ICONQUESTION } else { MB_OK | MB_ICONINFORMATION };
         MessageBoxW(None, PCWSTR(t.as_ptr()), w!("CiNotch"), style) == IDYES

@@ -132,7 +132,8 @@ fn misc_loop(hwnd: isize, sh: &Shared, bg: &BgShared) {
     let mut meetings: Vec<Meeting> = Vec::new();
     let mut told: HashSet<(String, i64)> = HashSet::new();
     let mut seen: Option<HashSet<u32>> = None;
-    let mut upd_at = Instant::now() - Duration::from_secs(6 * 3600 - 60);
+    // First check a minute after start, then every 6 hours. (Instant minus hours can underflow right after boot.)
+    let mut upd_next = Instant::now() + Duration::from_secs(60);
     let mut upd_told: Option<String> = None;
     loop {
         std::thread::sleep(Duration::from_secs(2));
@@ -175,7 +176,7 @@ fn misc_loop(hwnd: isize, sh: &Shared, bg: &BgShared) {
             if let Ok(list) = crate::notes::current() {
                 let ids: HashSet<u32> = list.iter().map(|n| n.id).collect();
                 if let Some(prev) = &seen {
-                    let fresh: Vec<Note> = list.into_iter().filter(|n| !prev.contains(&n.id) && !(n.title.is_empty() && n.body.is_empty())).collect();
+                    let fresh: Vec<Note> = list.into_iter().filter(|n| !(prev.contains(&n.id) || n.title.is_empty() && n.body.is_empty())).collect();
                     if !fresh.is_empty() {
                         bg.events.lock().unwrap().extend(fresh.into_iter().map(Ev::Note));
                         wake(hwnd);
@@ -187,8 +188,8 @@ fn misc_loop(hwnd: isize, sh: &Shared, bg: &BgShared) {
             seen = None;
         }
         // Новая версия: раз в 6 часов.
-        if cfg.updates && upd_at.elapsed() >= Duration::from_secs(6 * 3600) {
-            upd_at = Instant::now();
+        if cfg.updates && Instant::now() >= upd_next {
+            upd_next = Instant::now() + Duration::from_secs(6 * 3600);
             if let Some(ver) = http.as_ref().and_then(latest_version) {
                 if newer(&ver, env!("CARGO_PKG_VERSION")) && upd_told.as_deref() != Some(ver.as_str()) {
                     upd_told = Some(ver.clone());

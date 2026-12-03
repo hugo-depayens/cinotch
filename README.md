@@ -2,211 +2,311 @@
 
 # CiNotch
 
-**Чёлка под камерой ноутбука для Windows.** Показывает GitHub Actions, сессии и лимиты Claude Code, что играет, температуру железа и доступность ваших сайтов. Как «живой остров»: всплывает на громкость, яркость, наушники, зарядку, загрузки и включённую камеру. Внутри — чат с Claude, полка для файлов, задачи и программы прошлой сессии.
+**A notch under your laptop camera, for Windows.** It shows GitHub Actions, Claude Code sessions and limits, what's playing, hardware temperatures and whether your sites are up. Like a "live island", it pops out for volume, brightness, headphones, charging, downloads, the camera turning on, meetings and app notifications. Inside you get a Claude chat, a file shelf, tasks, a clipboard history, localhost ports, an eyedropper and your own command tiles.
 
-Нативный Rust: Win32, Direct2D, DirectWrite, WinHTTP, WASAPI. Без браузера и Electron. Один файл ≈ 1,5 МБ, своей памяти около 20 МБ. Ни одного ключа в коде: всё, что нужно, берётся с вашего компьютера.
+Native Rust: Win32, Direct2D, DirectWrite, WinHTTP, WASAPI. No browser, no Electron. One ≈1.5 MB file using about 20 MB of memory. No keys in the code: whatever it needs comes from your own computer.
 
-<img src="docs/img/hero.png" alt="CiNotch раскрыт под камерой" width="100%">
+**Not a developer?** Pick "For everyone" in the first-run wizard. GitHub is switched off completely, and you get music, system stats, the pocket and the live island.
+
+<img src="docs/img/hero.png" alt="CiNotch expanded under the camera" width="100%">
 
 </div>
 
 ---
 
-## Установка за минуту
+## Install in a minute
 
-1. Скачайте **`ci-notch.exe`** со страницы [Releases](../../releases/latest).
-2. Запустите и нажмите **«Да»** в вопросе «Установить CiNotch?».
+1. Download **`ci-notch.exe`** from [Releases](../../releases/latest).
+2. Run it and click **Yes** when asked "Install CiNotch?".
 
-Программа скопирует себя в `%LOCALAPPDATA%\Programs\CiNotch`, создаст ярлыки на рабочем столе и в «Пуске» и включит запуск вместе с Windows. Права администратора не нужны. Если нажать «Нет», программа просто запустится без установки.
+The app copies itself to `%LOCALAPPDATA%\Programs\CiNotch`, adds shortcuts to the desktop and Start, and starts with Windows. No admin rights needed. Click "No" to just run it without installing.
 
-> Windows SmartScreen может предупредить, что файл не подписан. Нажмите «Подробнее» → «Выполнить в любом случае». Если не хотите доверять готовому exe, соберите его сами, это одна команда (см. [Сборка](#сборка)).
+> Windows SmartScreen may warn that the file isn't signed. Click "More info" → "Run anyway". If you'd rather not trust a prebuilt exe, build it yourself with one command (see [Building](#building)).
 
-**GitHub подхватится сам**, если на компьютере уже настроен Git с входом в GitHub (Git for Windows, GitHub Desktop, `gh`). Останется открыть шестерёнку и выбрать организацию.
+On first launch a three-step wizard asks:
 
-Удалить: `ci-notch.exe --uninstall`. Уходят программа, ярлыки, автозапуск, настройки и хуки Claude Code.
+| 1. Where should the notch live? | 2. What should it show? |
+|:--:|:--:|
+| <img src="docs/img/setup-2.png" width="420"> | <img src="docs/img/setup-3.png" width="420"> |
+| Under the camera, top left, top right, or docked to the **left or right edge** of the screen. | **For coding** (GitHub CI/CD, Claude Code, site checks, ports) or **For everyone** (no GitHub at all). Every tab can be switched on or off. |
+
+The language (English or Russian) is chosen on the first step, and it follows your Windows language by default. You can change all of this later in Settings or with "Run setup again".
+
+**GitHub sets itself up** if Git is already signed in to GitHub on this computer (Git for Windows, GitHub Desktop, `gh`). Open the gear and pick an organization.
+
+Uninstall: `ci-notch.exe --uninstall`. This removes the app, shortcuts, autostart, settings and the Claude Code hooks.
+
+### Updates
+
+CiNotch checks GitHub Releases every 6 hours. When a new version is out, the island tells you; click it (or Settings → App → Check for updates). The new exe is downloaded, verified against the `ci-notch.exe.sha256` file published with the release, swapped in, and the app restarts. Turn this off with "Check for updates" in Settings → App.
 
 ---
 
-## Что умеет
+## What it does
 
-### Свёрнута: одна строка
+### Collapsed: one line
 
-<img src="docs/img/collapsed.png" alt="Свёрнутая чёлка" width="560">
+<img src="docs/img/collapsed.png" alt="Collapsed notch" width="560">
 
-Цветная точка и последний прогон («CI · идёт 3:34»), справа время и автор последнего коммита. Пока идёт сборка, по низу бежит тонкая полоска прогресса. Подсветка снизу показывает общий статус: зелёный — успешно, жёлтый — идёт, красный — упал.
+A colored dot and the latest run ("CI · running 3:34"), with the time and author of the latest commit on the right. While a build runs, a thin progress bar slides along the bottom. The glow underneath shows the overall status: green for success, yellow for running, red for failed.
 
-### Наведите мышь: панель с вкладками
+With GitHub off, the collapsed notch is calm: the clock and date, or what's playing. When a calendar meeting starts within the hour, it replaces the date.
 
-Слева — вкладки: CI/CD, сессии Claude Code, чат с Claude, «Пульс», кармашек, система, музыка. Страницы CI листаются колесом, свайпом по тачпаду (один жест — одна страница) или точками внизу. Клик по строке открывает прогон или коммит на GitHub.
+<img src="docs/img/calm.png" alt="Calm collapsed notch without GitHub" width="560">
 
-| CI/CD | Сборка |
+### Hover: a panel with tabs
+
+Tabs run down the left: CI/CD, Claude Code sessions, Ask Claude, Pulse, Pocket, System, Music, Tools. Only the tabs you enabled are shown. CI pages scroll with the wheel, a touchpad swipe (one gesture, one page) or the dots at the bottom. Click a row to open that run or commit on GitHub.
+
+| CI/CD | Build |
 |:--:|:--:|
 | <img src="docs/img/ci.png" width="420"> | <img src="docs/img/build.png" width="420"> |
-| Последние прогоны всех репозиториев: статус, длительность, давность. | Идущий прогон: текущий job и шаг, сколько примерно осталось. Оценка считается по медиане прошлых успешных прогонов. |
+| Latest runs across all repositories: status, duration, how long ago. | A running build: current job and step, and roughly how long is left, based on the median of past successful runs. |
 
-| Активность | Настройки |
+| Activity | Profile |
 |:--:|:--:|
-| <img src="docs/img/activity.png" width="420"> | <img src="docs/img/settings.png" width="420"> |
-| Коммиты организации за год, текущая и самая длинная серия дней. | Всё в самой панели: автозапуск, организация, репозитории, ушки, монитор, частота опроса. |
+| <img src="docs/img/activity.png" width="420"> | <img src="docs/img/profile.png" width="420"> |
+| The organization's commits this year, the current and the longest streak. | You on GitHub: followers, contributions this year and the contribution calendar, just like on github.com. |
 
-| Профиль | Мои репозитории |
+| My repositories | |
 |:--:|:--:|
-| <img src="docs/img/profile.png" width="420"> | <img src="docs/img/repos.png" width="420"> |
-| Вы на GitHub: подписчики, вклад за год и календарь вкладов как на github.com. | Ваши свежие репозитории, включая приватные: статус CI, язык, звёзды. |
+| <img src="docs/img/repos.png" width="420"> | |
+| Your recent repositories, private ones included: CI status, language, stars. | |
 
-Вместо организации в настройках можно выбрать свой аккаунт, тогда страницы CI покажут личные репозитории.
+You can pick your own account instead of an organization in Settings; the CI pages then show your personal repositories.
 
-Когда приходит новый коммит или прогон начинается или заканчивается, чёлка сама раскрывается на несколько секунд. Раскрытие идёт в такт обновлению экрана, без рывков.
+When a new commit lands or a run starts or finishes, the notch expands by itself for a few seconds. The animation is synced to your display's refresh rate, so it doesn't stutter.
 
-### Ушки по бокам
+### The ears
 
-| Слева — что играет | Справа — система и Claude |
+| Left: now playing | Right: system and Claude |
 |:--:|:--:|
 | <img src="docs/img/media.png" width="420"> | <img src="docs/img/system.png" width="420"> |
-| Spotify, YouTube в браузере, любой плеер Windows: размытая обложка во всю панель, пауза, назад/вперёд, перемотка мышью. | Кольцо лимита Claude Code. По клику: температура и загрузка процессора и видеокарты, память, лимиты на 5 часов и на неделю. |
+| Spotify, YouTube in a browser, any Windows player: blurred cover art across the panel, play/pause, previous/next, seeking with the mouse. | The Claude Code limit ring. Click it for CPU and GPU temperature and load, memory, and the 5-hour and weekly limits. |
 
-Правое ушко можно переключить на температуру или загрузку процессора, часы или выключить. Видеокарта опрашивается только пока эта панель открыта, чтобы не будить спящую дискретку.
+The right ear can show CPU temperature, CPU load, the clock, or nothing. The GPU is only polled while that panel is open, so a sleeping discrete GPU stays asleep.
 
-### Сессии Claude Code
+### Docked to a screen edge
 
-<img src="docs/img/sessions.png" alt="Сессии Claude Code" width="560">
+| Collapsed at the edge | Expanded from the edge |
+|:--:|:--:|
+| <img src="docs/img/edge.png" width="120"> | <img src="docs/img/edge-open.png" width="420"> |
+| A slim pill: status dot, time, music bars or timer, camera and mic dots. | The panel slides out from the edge. Drag the notch up or down to change its height. |
 
-Все запущенные Claude Code: какой проект, что делает, кто ждёт разрешения. Когда Claude закончил или спрашивает «можно?», чёлка всплывает «островом»; клик — переход в окно терминала с этой сессией.
+Drag the notch to the left or right edge of the screen (or pick "left edge" / "right edge" in Settings → Look) and it docks there instead of hanging under the camera.
 
-<img src="docs/img/island-claude.png" alt="Остров: Claude ждёт" width="560">
+### Claude Code sessions
 
-Работает через [хуки Claude Code](https://docs.claude.com/en/docs/claude-code/hooks): включите «Сессии Claude» в настройках чёлки (или `ci-notch.exe --claude-hooks`). В `~/.claude/settings.json` добавятся пять строк вызова `ci-notch.exe --hook`, ваши хуки и строка состояния остаются, рядом кладётся копия `settings.json.cinotch-bak`. Выключение убирает только свои строки.
+<img src="docs/img/sessions.png" alt="Claude Code sessions" width="560">
 
-### Живой остров
+Every running Claude Code: which project, what it's doing, who's waiting for permission, plus each session's cost and how full its context is. When Claude finishes or asks "may I?", the notch pops up as an island; click it to jump to that session's terminal window.
 
-<img src="docs/img/island.png" alt="Остров громкости" width="560">
+<img src="docs/img/island-claude.png" alt="Island: Claude needs permission" width="560">
 
-Чёлка ненадолго вытягивается и показывает: громкость и выключение звука, яркость, подключённые наушники с зарядом, зарядку и низкий заряд, скачивание файла, новый скриншот. Скачанное и скриншоты сами ложатся на полку — оттуда их можно утащить мышью в любое окно. Пока камера или микрофон заняты какой-то программой, в свёрнутой чёлке горят зелёная и оранжевая точки. В меню по правому клику — таймер на 5–60 минут, он тикает прямо в чёлке.
+This uses [Claude Code hooks](https://docs.claude.com/en/docs/claude-code/hooks). Turn on "Claude sessions" in Settings → Claude (or run `ci-notch.exe --claude-hooks`). Five lines calling `ci-notch.exe --hook` are added to `~/.claude/settings.json`; your own hooks and status line stay, and a backup `settings.json.cinotch-bak` is saved next to it. Turning it off removes only CiNotch's lines.
 
-### Пульс: до пяти адресов
+#### Allow or deny from the notch (opt-in)
 
-<img src="docs/img/pulse.png" alt="Пульс" width="560">
+<img src="docs/img/perm.png" alt="Permission request in the notch" width="560">
 
-Впишите сайт, API или сервер — чёлка проверяет его раз в минуту обычным GET. Ответ 200–399 — живой; при сбое проверка повторяется через 5 секунд, чтобы не дёргаться от разовых ошибок. Столбики — время ответа за последние полчаса. Упал или поднялся — всплывает остров.
+Turn on "Allow from the notch" in Settings → Claude. When Claude Code asks for permission, the notch shows **Allow** and **Deny**. If you don't answer within the wait time (30 s by default, adjustable), nothing is decided for you: the terminal asks as usual. This adds a `PermissionRequest` hook calling `ci-notch.exe --perm`; switching the option off removes it. It is off by default.
 
-Если адрес отдаёт JSON страницы статуса, в строке будет точка на каждый сервис и средний аптайм, а по клику — подробности: каждый сервис, аптайм за 24 часа, 7 и 30 дней и полоска по дням. Кнопка сверху открывает сам сайт: домен из адреса без пути (`…/api/sla.json` → `https://status.example.com/`). Понимает формат `{overall, groups:[{services:[{name, state, uptime, days}]}]}`, просто `{services:[…]}` и Atlassian Statuspage (`/api/v2/summary.json`).
+### Live island
 
-<img src="docs/img/status.png" alt="Подробности страницы статуса" width="560">
+<img src="docs/img/island.png" alt="Volume island" width="560">
 
-### Кармашек: полка, задачи, программы
+The notch briefly stretches out to show volume and mute, brightness, connected headphones and their battery, charging and low battery, a file download, a new screenshot, a meeting starting in 5 minutes, and (optionally) notifications from other apps. Downloads and screenshots land on the shelf, ready to drag into any window. While an app is using the camera or microphone, green and orange dots light up in the collapsed notch. Right-click for a 5–60 minute timer that ticks right in the notch.
 
-| Полка | Задачи | Программы |
-|:--:|:--:|:--:|
-| <img src="docs/img/shelf.png" width="280"> | <img src="docs/img/tasks.png" width="280"> | <img src="docs/img/apps.png" width="280"> |
-| Бросьте в чёлку файл, ссылку или текст — полежит здесь, пока не утащите обратно. | Короткий список дел: **`Ctrl+Shift+T`** — открыть и сразу писать, Enter — добавить, клик — готово. | Что было открыто в прошлый раз. После перезагрузки — «Открыть всё» одной кнопкой; лишнее отмечается и больше не предлагается. |
+**App notifications** are off by default. Turn them on in Settings → Look; Windows asks once for access to notifications. CiNotch only reads them to show the title on the island and stores nothing.
 
-Всё хранится локально в `%APPDATA%\CiNotch\`.
+### Pulse: up to five addresses
 
-### Спросить Claude: `Ctrl+Shift+C`
+<img src="docs/img/pulse.png" alt="Pulse" width="560">
 
-<img src="docs/img/ask.png" alt="Вопрос к Claude" width="560">
+Add a site, an API or a server, and the notch checks it once a minute with a plain GET. A 200–399 reply means up; on failure it retries after 5 seconds so a one-off error doesn't cause noise. The bars are response times for the last half hour. When something goes down or comes back, an island pops up.
 
-Чат с вашим локальным **Claude Code** (`claude -p`): ответ печатается по мере генерации, с жирным, `кодом`, списками и блоками кода. Можно выбрать Sonnet или Haiku. Разговоры сохраняются: кнопка «Новый чат», список прошлых чатов, «Копировать ответ». Процесс остаётся запущенным, поэтому следующие ответы идут сразу и помнят разговор; после 10 минут тишины он закрывается.
+If the address returns a status-page JSON, the row shows a dot per service and the average uptime; click it for details: every service, uptime for 24 hours, 7 and 30 days, and a per-day strip. The button at the top opens the site itself (the address's domain without the path: `…/api/sla.json` → `https://status.example.com/`). Supported formats: `{overall, groups:[{services:[{name, state, uptime, days}]}]}`, plain `{services:[…]}`, and Atlassian Statuspage (`/api/v2/summary.json`).
 
-Claude может создавать папки и файлы (например, скрипты) на рабочем столе, в документах и загрузках: «создай на рабочем столе папку Скрипты и положи туда скрипт…». Его действия видны зелёными плашками. Удалять и запускать что-либо ему нельзя.
+<img src="docs/img/status.png" alt="Status page details" width="560">
 
-Поле ввода как обычное: Enter — отправить, Shift+Enter — новая строка, Ctrl+A/C/X/V, выделение мышью и Shift+стрелками, слова — Ctrl+стрелки. Esc или клик мимо — спрятать (чат сохранится). Нужен установленный и залогиненный [Claude Code](https://docs.claude.com/en/docs/claude-code). Без него остальная чёлка работает как обычно.
+### Pocket: shelf, tasks, apps, clipboard
 
-### Файл на полку или в Telegram
+| Shelf | Tasks |
+|:--:|:--:|
+| <img src="docs/img/shelf.png" width="420"> | <img src="docs/img/tasks.png" width="420"> |
+| Drop a file, link or text onto the notch and it stays here until you drag it back out. | A short to-do list: **`Ctrl+Shift+T`** opens it ready to type, Enter adds, click marks done. |
 
-<img src="docs/img/pocket.png" alt="Кармашек для файла" width="420">
+| Apps | Clipboard |
+|:--:|:--:|
+| <img src="docs/img/apps.png" width="420"> | <img src="docs/img/clips.png" width="420"> |
+| What was open last time. After a reboot, "Open selected" reopens it in one click; anything you untick isn't offered again. | The last 20 texts you copied. Click to copy again. Kept in memory only; passwords from password managers are skipped. |
 
-Поднесите файл мышью к чёлке — она раскроется на две половины и потянется за курсором. Слева «На полку», справа «В Telegram»: Telegram Desktop выйдет вперёд с окном «Переслать» и этим файлом, останется выбрать чат. Без бота и токенов, файлы никуда, кроме вашего Telegram, не уходят.
+Everything is stored locally in `%APPDATA%\CiNotch\`. The clipboard history can be turned off in Settings → App.
 
-### Мелочи
+### Tools
 
-- **Стрелки** при раскрытой панели: ↑/↓ — вкладки слева, ←/→ — страницы внутри вкладки (CI, разделы кармашка). Пока печатаете в поле, стрелки двигают курсор.
-- **Esc** закрывает раскрытую панель. Клавиша перехватывается, только пока панель открыли вы.
-- В полноэкранной игре или видео чёлка прячется. Окна скриншотов (Win+Shift+S, ShareX, Lightshot) полноэкранными не считаются.
-- Повторный запуск ярлыка раскрывает уже работающую чёлку.
-- Чёлку можно перетащить мышью на другой монитор или к краю экрана: она встанет слева, по центру или справа. То же — в меню «Положение».
-- Правый клик открывает меню: «Обновить», «Таймер», «Положение», «Настройки», «Файл настроек», «Выход».
+| Ports | Eyedropper |
+|:--:|:--:|
+| <img src="docs/img/dev.png" width="420"> | <img src="docs/img/colors.png" width="420"> |
+| What's listening on localhost: port, process, whether it's visible on the network. **Open** launches it in the browser, **Stop** quits the process (with a confirmation). Windows services are hidden. | Point at anything on screen and press **`Ctrl+Alt+P`**: the color's hex is copied and kept here. Click a swatch to copy it again. |
+
+Also here:
+
+- **Microphone**: mute or unmute the default mic, or press **`Ctrl+Alt+M`** anywhere.
+- **Keep awake**: stop Windows from sleeping or turning off the screen.
+- **Tiles**: your own commands, like xbar. Each tile runs a command every N seconds and shows its output; click a tile to run it now.
+
+```json
+"widgets": [
+  { "name": "IP", "cmd": "curl -s ifconfig.me", "every": 300 },
+  { "name": "Branch", "cmd": "git -C C:/code/app branch --show-current", "every": 60 }
+]
+```
+
+### Ask Claude: `Ctrl+Shift+C`
+
+<img src="docs/img/ask.png" alt="Asking Claude" width="560">
+
+A chat with your local **Claude Code** (`claude -p`). Replies stream in with bold, `code`, lists and code blocks. Pick Sonnet or Haiku. Conversations are saved: "New chat", a list of past chats, "Copy answer". The process stays running, so follow-up answers come right away and remember the conversation; it closes after 10 minutes of silence.
+
+Claude can create folders and files (scripts, for example) on your Desktop, in Documents and in Downloads: "make a Scripts folder on my desktop and put a script there that…". Its actions show as green chips. It can't delete or run anything.
+
+The input works as you'd expect: Enter sends, Shift+Enter adds a line, Ctrl+A/C/X/V, mouse and Shift+arrow selection, Ctrl+arrows by word. Esc or a click outside hides it (the chat is kept). Requires an installed and signed-in [Claude Code](https://docs.claude.com/en/docs/claude-code). Without it, the rest of the notch works as usual.
+
+### A file to the shelf or to Telegram
+
+<img src="docs/img/pocket.png" alt="Dropping a file" width="420">
+
+Drag a file toward the notch: it splits into two halves and follows the cursor. Left is "To the shelf", right is "To Telegram": Telegram Desktop comes forward with the Forward dialog and that file, and you pick the chat. No bot, no tokens; files go nowhere except your own Telegram.
+
+### Calendar
+
+Add one or more ICS links (Google Calendar's "Secret address in iCal format", Outlook's published calendar, etc.) and the notch reminds you 5 minutes before a meeting; click the island to join (Meet, Zoom, Teams links are recognized). The next meeting also replaces the date in the calm collapsed view. Recurring events (daily and weekly) and cancellations are handled.
+
+```json
+"calendars": ["https://calendar.google.com/calendar/ical/…/basic.ics"]
+```
+
+### Small things
+
+- **Arrows** with the panel open: ↑/↓ switch tabs, ←/→ switch pages within a tab (CI, Pocket sections, Settings sections). While you're typing in a field, arrows move the cursor.
+- **Esc** closes the expanded panel. The key is only captured while you opened the panel yourself.
+- The notch hides during full-screen games and videos. Screenshot overlays (Win+Shift+S, ShareX, Lightshot) don't count as full screen.
+- Launching the shortcut again expands the running notch.
+- Drag the notch with the mouse to another monitor, to the top left / center / right, or to a screen edge. The right-click "Position" menu does the same.
+- Right-click menu: Refresh now, Timer, Position, Settings, Config file, Quit.
 
 ---
 
-## Безопасность и токены
+## Settings
 
-В коде и в репозитории нет ни одного токена. Всё берётся с вашего компьютера в момент запроса и **никуда не сохраняется**.
+<img src="docs/img/settings.png" alt="Settings" width="560">
 
-**GitHub.** Токен ищется по порядку:
-1. поле `token` в настройках (по умолчанию пусто);
-2. переменная `GITHUB_TOKEN` или `GH_TOKEN`;
-3. входы GitHub в диспетчере учётных данных Windows (их туда кладёт Git Credential Manager), сначала учётки из `git_username`;
-4. `git credential fill`, без всплывающих окон.
+Click the gear in the panel. Settings are split into sections:
 
-Если GitHub отклоняет токен, берётся следующий. Токен отправляется только на `https://api.github.com/`. Нужны права на чтение репозиториев и Actions (для приватных — `repo`).
+| Section | What's there |
+|---|---|
+| **Look** | Position, screen, left and right ears, language, color glow, live island, camera and mic dots, hide in full screen, expand on events, app notifications |
+| **Tabs** | Turn each of the eight tabs on or off. A disabled tab does nothing at all: without CI/CD the notch never contacts GitHub |
+| **GitHub** | On/off, organization or your account, repositories, how often to poll |
+| **Claude** | Session hooks, allow from the notch, how long to wait for an answer, chat model |
+| **Keys** | Click a row and press a new shortcut; Esc cancels, Backspace turns the shortcut off |
+| **App** | Start with Windows, check for updates, clipboard history, keep awake, calendars, run setup again, open the config file, quit |
 
-**Claude Code.** Лимиты берутся из трёх мест:
-- строки состояния Claude Code, если вы её подключили (см. ниже);
-- ответов `claude -p`;
-- запроса к `api.anthropic.com` с уже выданным вам токеном из `~/.claude/.credentials.json`. Токен только читается: программа его не обновляет, не копирует и не шлёт никуда, кроме Anthropic.
+| Tabs | Keys |
+|:--:|:--:|
+| <img src="docs/img/settings-tabs.png" width="420"> | <img src="docs/img/settings-keys.png" width="420"> |
 
-Если Claude Code нет, кольцо будет серым с «—». Тогда правое ушко лучше переключить на процессор или часы.
+Everything is stored in `%APPDATA%\CiNotch\config.json`:
 
-### Точные лимиты через строку состояния (по желанию)
+| Key | What it is | Default |
+|---|---|---|
+| `lang` | interface language: `en` or `ru` | your Windows language |
+| `tabs` | enabled tabs: `ci`, `claude`, `ask`, `pulse`, `pocket`, `sys`, `media`, `dev` | all |
+| `anchor` | where the notch sits: `left`, `center`, `right`, `edge-left`, `edge-right` | `center` |
+| `edge_y` | height on a screen edge, 0..1 | `0.4` |
+| `org` | GitHub organization or user | — |
+| `repos` | repositories; empty means those pushed to in the last 30 days (up to four) | `[]` |
+| `git_username` | whose Credential Manager entries to try first | — |
+| `poll_seconds` | how often to ask GitHub | `30` |
+| `left` / `right` | ears: `media` / `claude`, `cpu`, `load`, `time`, `off` | `media` / `claude` |
+| `ask_model` | `sonnet` or `haiku` | `sonnet` |
+| `hotkey` | Ask Claude | `ctrl+shift+c` |
+| `todo_hotkey` | Tasks | `ctrl+shift+t` |
+| `mic_hotkey` | mute the microphone | `ctrl+alt+m` |
+| `picker_hotkey` | eyedropper | `ctrl+alt+p` |
+| `perm_wait` | seconds to wait for Allow/Deny before the terminal asks | `30` |
+| `health` | Pulse addresses: `[{"name": "", "url": "https://…"}]`, up to five | `[]` |
+| `calendars` | ICS links, up to five | `[]` |
+| `widgets` | custom tiles: `[{"name", "cmd", "every"}]` | `[]` |
+| `clipboard` | clipboard history | `true` |
+| `keep_awake` | keep the PC awake | `false` |
+| `notes` | show other apps' notifications on the island | `false` |
+| `updates` | check GitHub Releases for new versions | `true` |
+| `island` | pop up for volume, brightness, downloads | `true` |
+| `privacy` | camera and microphone dots | `true` |
+| `monitor`, `peek`, `hide_fullscreen`, `glow`, `autostart` | screen and behavior | — |
 
-Добавьте в `~/.claude/settings.json` (замените `<имя>` на своё):
+Errors are written to `%APPDATA%\CiNotch\errors.log`.
+
+---
+
+## Security and tokens
+
+There are no tokens in the code or the repository. Everything is read from your computer at request time and **never stored**.
+
+**GitHub** (only when the CI/CD tab is on). The token is looked up in this order:
+1. the `token` field in the config (empty by default);
+2. the `GITHUB_TOKEN` or `GH_TOKEN` environment variable;
+3. GitHub sign-ins in Windows Credential Manager (Git Credential Manager puts them there), entries for `git_username` first;
+4. `git credential fill`, without any pop-up windows.
+
+If GitHub rejects a token, the next one is tried. The token is only ever sent to `https://api.github.com/`. It needs read access to repositories and Actions (`repo` for private ones).
+
+**Claude Code.** Limits come from three places:
+- the Claude Code status line, if you connect it (see below);
+- `claude -p` replies;
+- a request to `api.anthropic.com` with the token already issued to you in `~/.claude/.credentials.json`. The token is only read: CiNotch doesn't refresh it, copy it or send it anywhere except Anthropic.
+
+Without Claude Code the ring is grey with "—"; switch the right ear to CPU or the clock.
+
+**Updates** are downloaded only from this repository's GitHub Releases and installed only if the SHA-256 matches the checksum file in the same release.
+
+### Exact limits via the status line (optional)
+
+Add this to `~/.claude/settings.json` (replace `<name>` with your user name):
 
 ```json
 "statusLine": {
   "type": "command",
-  "command": "C:/Users/<имя>/AppData/Local/Programs/CiNotch/ci-notch.exe --statusline"
+  "command": "C:/Users/<name>/AppData/Local/Programs/CiNotch/ci-notch.exe --statusline"
 }
 ```
 
-Claude Code начнёт передавать проценты и время сброса, а внизу терминала появится строка «Sonnet · 5ч 24% · неделя 41%». Когда Claude Code закрыт, чёлка показывает последние сохранённые значения.
+Claude Code then passes the percentages, reset times, session cost and context usage, and a "Sonnet · 5h 24% · week 41%" line appears at the bottom of the terminal. When Claude Code is closed, the notch shows the last saved values.
 
 ---
 
-## Настройки
+## Building
 
-Всё основное меняется шестерёнкой в панели. Полный список — в `%APPDATA%\CiNotch\config.json`:
-
-| Ключ | Что это | По умолчанию |
-|---|---|---|
-| `org` | организация или пользователь GitHub | — |
-| `repos` | список репозиториев; пусто — те, куда пушили за 30 дней (до четырёх) | `[]` |
-| `git_username` | чьи входы из диспетчера учётных данных брать первыми | — |
-| `poll_seconds` | как часто спрашивать GitHub | `30` |
-| `left` / `right` | ушки: `media` / `claude`, `cpu`, `load`, `time`, `off` | `media` / `claude` |
-| `ask_model` | `sonnet` или `haiku` | `sonnet` |
-| `hotkey` | горячая клавиша вопроса | `ctrl+shift+c` |
-| `todo_hotkey` | горячая клавиша задач | `ctrl+shift+t` |
-| `anchor` | где стоит чёлка: `left`, `center`, `right` | `center` |
-| `health` | адреса «Пульса»: `[{"name": "", "url": "https://…"}]`, до пяти | `[]` |
-| `island` | всплывать «островом» на громкость, яркость, загрузки | `true` |
-| `privacy` | точки камеры и микрофона | `true` |
-| `monitor`, `peek`, `hide_fullscreen`, `glow`, `autostart` | экран и поведение | — |
-
-Ошибки пишутся в `%APPDATA%\CiNotch\errors.log`.
-
----
-
-## Сборка
-
-Нужен [Rust](https://rustup.rs) (stable, MSVC).
+Requires [Rust](https://rustup.rs) (stable, MSVC).
 
 ```powershell
-git clone <этот репозиторий>
+git clone <this repository>
 cd CiNotch
 cargo build --release
 .\target\release\ci-notch.exe
 ```
 
-Для отладки:
-- `--open [--page 0..3] [--settings | --media | --sys]` — панель остаётся раскрытой;
-- `--demo` — подмешать выдуманный идущий прогон;
-- `--snapshot <папка>` — нарисовать все экраны на выдуманных данных (так сделаны картинки в этом README);
-- `--diag` — показать, где нашёлся токен (печатается только его длина);
-- `CINOTCH_LOG=путь` — писать журнал.
+For debugging:
+- `--open [--page 0..3] [--settings | --media | --sys]` keeps the panel expanded;
+- `--demo` mixes in a made-up running build;
+- `--snapshot <folder> [--lang en]` renders every screen with made-up data (that's how the pictures in this README were made);
+- `--diag` shows where the token was found (only its length is printed);
+- `CINOTCH_LOG=<path>` writes a log.
 
-Релиз собирается сам: тег `v*` → GitHub Actions → `ci-notch.exe` появляется в Releases.
+Releases build themselves: a `v*` tag → GitHub Actions → `ci-notch.exe` and `ci-notch.exe.sha256` appear in Releases.
 
-## Лицензия
+## License
 
 [MIT](LICENSE)

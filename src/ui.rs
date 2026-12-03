@@ -844,7 +844,8 @@ fn calm(g: &mut Gfx, v: &View, m: &Media, ox: f32, w: f32, h: f32) {
     let wd = (n.div_euclid(86400) + 3).rem_euclid(7) as usize;
     let months = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
     let days = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
-    let mut date = format!("{}, {d} {}", days[wd], months[(mo as usize + 11) % 12]);
+    let month = months[(mo as usize + 11) % 12];
+    let mut date = if crate::i18n::en() { format!("{}, {} {d}", crate::i18n::tr(days[wd]), crate::i18n::tr(month)) } else { format!("{}, {d} {month}", days[wd]) };
     // Скоро встреча — вместо даты.
     if let Some(mt) = v.ex.meeting.as_ref().filter(|mt| mt.start - v.now <= 3600) {
         date = if mt.start <= v.now { format!("сейчас · {}", mt.title) } else { format!("{} · {}", clock(mt.start, v.now, v.tz), mt.title) };

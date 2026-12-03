@@ -614,7 +614,7 @@ pub fn perm_detail(tool: &str, input: &Value) -> String {
 
 /// Решение для Claude Code: разрешить или отклонить.
 pub fn perm_output(allow: bool) -> String {
-    let decision = if allow { json!({ "behavior": "allow" }) } else { json!({ "behavior": "deny", "message": "Отклонено в CiNotch" }) };
+    let decision = if allow { json!({ "behavior": "allow" }) } else { json!({ "behavior": "deny", "message": crate::i18n::tr("Отклонено в CiNotch") }) };
     json!({ "hookSpecificOutput": { "hookEventName": PERM_EVENT, "decision": decision } }).to_string()
 }
 

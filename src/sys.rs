@@ -262,10 +262,10 @@ pub fn statusline() {
         parts.push(m.to_string());
     }
     if let Some(p) = five["used_percentage"].as_f64() {
-        parts.push(format!("5ч {}%", p.round()));
+        parts.push(crate::i18n::tr(&format!("5ч {}%", p.round())).into_owned());
     }
     if let Some(p) = week["used_percentage"].as_f64() {
-        parts.push(format!("неделя {}%", p.round()));
+        parts.push(crate::i18n::tr(&format!("неделя {}%", p.round())).into_owned());
     }
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{}", parts.join(" · "));
