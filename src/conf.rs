@@ -37,6 +37,10 @@ pub struct Config {
     pub hotkey: String,
     /// Горячая клавиша списка задач.
     pub todo_hotkey: String,
+    /// Горячая клавиша терминала.
+    pub term_hotkey: String,
+    /// Горячая клавиша истории буфера: выбрать и вставить.
+    pub clip_hotkey: String,
     /// Где у верхнего края стоит чёлка: «left», «center», «right».
     pub anchor: String,
     /// «Пульс»: до пяти адресов, которые проверяются раз в минуту (имя, адрес).
@@ -55,11 +59,27 @@ pub struct Config {
     pub edge_y: f32,
     /// Не давать ноутбуку засыпать.
     pub keep_awake: bool,
+    /// Всё, что связано с Claude: вкладки, кольцо лимита, запросы к Anthropic, острова сессий.
+    pub claude: bool,
+    /// Разделы «Инструментов»: ports, conns, net, picker, tiles.
+    pub tools: Vec<String>,
+    /// Показывать рутину: службы Windows, внутренние порты программ, виртуальные адаптеры.
+    pub show_routine: bool,
+    /// Плитки «Системы» по порядку (см. ALL_SYS).
+    pub sys_tiles: Vec<String>,
+    /// Остров, когда Microsoft Defender что-то нашёл.
+    pub av_alerts: bool,
+    /// Остров, когда VPN включился или отключился.
+    pub vpn_alerts: bool,
     /// Горячие клавиши: выключить микрофон, пипетка.
     pub mic_hotkey: String,
     pub picker_hotkey: String,
     /// История буфера обмена (только в памяти, пароли из менеджеров не попадают).
     pub clipboard: bool,
+    /// Общий буфер: включён, код связки, свои компьютеры («адрес» или «адрес:порт»).
+    pub clip_sync: bool,
+    pub clip_code: String,
+    pub clip_peers: Vec<String>,
     /// Календари: ссылки на ICS (Google, Outlook, iCloud дают такую ссылку без ключей).
     pub calendars: Vec<String>,
     /// Свои плитки: (название, команда, раз в сколько секунд).
@@ -72,11 +92,44 @@ pub struct Config {
     pub notes: bool,
 }
 
-pub const ALL_TABS: [&str; 8] = ["ci", "claude", "ask", "pulse", "pocket", "sys", "media", "dev"];
+pub const ALL_TABS: [&str; 9] = ["ci", "claude", "ask", "pulse", "pocket", "sys", "media", "dev", "term"];
+/// Плитки «Системы»: кольца лимита Claude, процессор, видеокарта, память, видеопамять, сеть, батарея,
+/// диски, ядра, программы, VPN, антивирус, время работы.
+pub const ALL_SYS: [&str; 13] = ["claude", "cpu", "gpu", "ram", "vram", "net", "battery", "disk", "cores", "procs", "vpn", "av", "uptime"];
+pub const DEFAULT_SYS: [&str; 7] = ["claude", "cpu", "gpu", "ram", "vram", "net", "battery"];
+/// Разделы вкладки «Инструменты».
+pub const ALL_TOOLS: [&str; 5] = ["ports", "conns", "net", "picker", "tiles"];
 
 impl Config {
+    /// Включённые разделы «Инструментов» (номера в ALL_TOOLS); пусто — все.
+    pub fn tools_on(&self) -> Vec<usize> {
+        let v: Vec<usize> = (0..ALL_TOOLS.len()).filter(|&i| self.tools.iter().any(|t| t == ALL_TOOLS[i])).collect();
+        if v.is_empty() {
+            (0..ALL_TOOLS.len()).collect()
+        } else {
+            v
+        }
+    }
+
+    /// Плитки «Системы» в порядке ALL_SYS; кольца Claude — только если Claude включён.
+    pub fn sys_on(&self, k: &str) -> bool {
+        (k != "claude" || self.claude) && self.sys_tiles.iter().any(|t| t == k)
+    }
+
     pub fn tab_on(&self, k: &str) -> bool {
+        if !self.claude && (k == "claude" || k == "ask") {
+            return false;
+        }
         self.tabs.iter().any(|t| t == k)
+    }
+
+    /// Правое ушко с учётом выключенного Claude (тогда вместо кольца лимита — часы).
+    pub fn right_ear(&self) -> &str {
+        if !self.claude && self.right == "claude" {
+            "time"
+        } else {
+            &self.right
+        }
     }
 
     /// GitHub нужен только вкладке CI/CD.
@@ -117,6 +170,8 @@ impl Default for Config {
             ask_model: "sonnet".into(),
             hotkey: "ctrl+shift+c".into(),
             todo_hotkey: "ctrl+shift+t".into(),
+            term_hotkey: "ctrl+alt+t".into(),
+            clip_hotkey: "ctrl+b".into(),
             anchor: "center".into(),
             health: Vec::new(),
             island: true,
@@ -126,6 +181,15 @@ impl Default for Config {
             setup_done: false,
             edge_y: 0.4,
             keep_awake: false,
+            claude: true,
+            tools: ALL_TOOLS.iter().map(|s| s.to_string()).collect(),
+            show_routine: false,
+            sys_tiles: DEFAULT_SYS.iter().map(|s| s.to_string()).collect(),
+            av_alerts: true,
+            clip_sync: false,
+            clip_code: String::new(),
+            clip_peers: Vec::new(),
+            vpn_alerts: true,
             mic_hotkey: "ctrl+alt+m".into(),
             picker_hotkey: "ctrl+alt+p".into(),
             clipboard: true,
@@ -182,6 +246,8 @@ pub fn load() -> (Config, bool) {
         ask_model: v["ask_model"].as_str().map(String::from).unwrap_or(d.ask_model),
         hotkey: v["hotkey"].as_str().map(String::from).unwrap_or(d.hotkey),
         todo_hotkey: v["todo_hotkey"].as_str().map(String::from).unwrap_or(d.todo_hotkey),
+        term_hotkey: v["term_hotkey"].as_str().map(String::from).unwrap_or(d.term_hotkey),
+        clip_hotkey: v["clip_hotkey"].as_str().map(String::from).unwrap_or(d.clip_hotkey),
         anchor: v["anchor"].as_str().map(String::from).unwrap_or(d.anchor),
         health: v["health"]
             .as_array()
@@ -190,12 +256,31 @@ pub fn load() -> (Config, bool) {
         island: v["island"].as_bool().unwrap_or(d.island),
         privacy: v["privacy"].as_bool().unwrap_or(d.privacy),
         // Старые настройки без списка вкладок: всё включено, как было; «dev» — новая, тоже включаем.
-        tabs: v["tabs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|x| ALL_TABS.contains(x)).map(String::from).collect()).unwrap_or(d.tabs),
+        tabs: v["tabs"]
+            .as_array()
+            .map(|a| {
+                let mut t: Vec<String> = a.iter().filter_map(|x| x.as_str()).filter(|x| ALL_TABS.contains(x)).map(String::from).collect();
+                // Вкладка «Терминал» появилась в 0.5 — включаем один раз и тем, кто настраивал вкладки раньше.
+                if v["tabs_rev"].as_u64().unwrap_or(0) < 5 && !t.iter().any(|x| x == "term") {
+                    t.push("term".into());
+                }
+                t
+            })
+            .unwrap_or(d.tabs),
         lang: v["lang"].as_str().filter(|l| *l == "ru" || *l == "en").map(String::from).unwrap_or(d.lang),
         // Файл настроек уже был — человек пользовался программой до мастера, не мучаем его.
         setup_done: v["setup_done"].as_bool().unwrap_or(true),
         edge_y: v["edge_y"].as_f64().map(|f| (f as f32).clamp(0.05, 0.95)).unwrap_or(d.edge_y),
         keep_awake: v["keep_awake"].as_bool().unwrap_or(false),
+        claude: v["claude"].as_bool().unwrap_or(true),
+        tools: v["tools"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|x| ALL_TOOLS.contains(x)).map(String::from).collect()).unwrap_or(d.tools),
+        show_routine: v["show_routine"].as_bool().unwrap_or(false),
+        sys_tiles: v["sys_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|x| ALL_SYS.contains(x)).map(String::from).collect()).unwrap_or(d.sys_tiles),
+        av_alerts: v["av_alerts"].as_bool().unwrap_or(true),
+        clip_sync: v["clip_sync"].as_bool().unwrap_or(false),
+        clip_code: v["clip_code"].as_str().unwrap_or("").to_string(),
+        clip_peers: v["clip_peers"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(String::from).collect()).unwrap_or_default(),
+        vpn_alerts: v["vpn_alerts"].as_bool().unwrap_or(true),
         mic_hotkey: v["mic_hotkey"].as_str().map(String::from).unwrap_or(d.mic_hotkey),
         picker_hotkey: v["picker_hotkey"].as_str().map(String::from).unwrap_or(d.picker_hotkey),
         clipboard: v["clipboard"].as_bool().unwrap_or(d.clipboard),
@@ -228,15 +313,27 @@ pub fn save(c: &Config) {
         "ask_model": c.ask_model,
         "hotkey": c.hotkey,
         "todo_hotkey": c.todo_hotkey,
+        "term_hotkey": c.term_hotkey,
+        "clip_hotkey": c.clip_hotkey,
         "anchor": c.anchor,
         "health": c.health.iter().map(|(n, u)| json!({ "name": n, "url": u })).collect::<Vec<_>>(),
         "island": c.island,
         "privacy": c.privacy,
         "tabs": c.tabs,
+        "tabs_rev": 5,
         "lang": c.lang,
         "setup_done": c.setup_done,
         "edge_y": c.edge_y,
         "keep_awake": c.keep_awake,
+        "claude": c.claude,
+        "tools": c.tools,
+        "show_routine": c.show_routine,
+        "sys_tiles": c.sys_tiles,
+        "av_alerts": c.av_alerts,
+        "clip_sync": c.clip_sync,
+        "clip_code": c.clip_code,
+        "clip_peers": c.clip_peers,
+        "vpn_alerts": c.vpn_alerts,
         "mic_hotkey": c.mic_hotkey,
         "picker_hotkey": c.picker_hotkey,
         "clipboard": c.clipboard,

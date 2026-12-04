@@ -23,6 +23,7 @@ pub fn tab_info(key: &str) -> (&'static str, &'static str, &'static str) {
         "pocket" => ("\u{E7B8}", "Карман", "полка, буфер, задачи"),
         "sys" => ("\u{E7F4}", "Система", "железо, сеть, батарея"),
         "media" => ("\u{E8D6}", "Музыка", "что играет"),
+        "term" => ("\u{E756}", "Терминал", "команды с подсказками"),
         _ => ("\u{E74C}", "Инструменты", "порты, пипетка, свои плитки"),
     }
 }
@@ -64,7 +65,9 @@ fn choice_row(g: &Gfx, v: &View, x: f32, y: f32, w: f32, label: &str, value: &st
 
 /// Плитки вкладок: значок, название, пояснение, переключатель.
 fn tab_tiles(g: &Gfx, v: &View, c: &Config, body: Rect, hits: &mut Vec<Hit>) {
-    let (cols, rows) = (2usize, 4usize);
+    let n = crate::conf::ALL_TABS.len();
+    let cols = if n > 8 { 3usize } else { 2 };
+    let rows = n.div_ceil(cols);
     let gap = 8.0;
     let tw = (body.w - gap) / cols as f32;
     let th = ((body.h - gap * (rows as f32 - 1.0)) / rows as f32).min(40.0);
@@ -98,7 +101,7 @@ pub(super) fn settings_view(g: &Gfx, v: &View, s: &Snapshot, c: &Config, ox: f32
             choice_row(g, v, lx, row(0), colw, "Где стоит", &label_of(&DOCKS, &c.anchor), Act::Anchor, hits);
             choice_row(g, v, lx, row(1), colw, "Экран", &monitor, Act::Monitor, hits);
             choice_row(g, v, lx, row(2), colw, "Ушко слева", &label_of(&LEFTS, &c.left), Act::LeftMode, hits);
-            choice_row(g, v, lx, row(3), colw, "Ушко справа", &label_of(&RIGHTS, &c.right), Act::RightMode, hits);
+            choice_row(g, v, lx, row(3), colw, "Ушко справа", &label_of(&RIGHTS, c.right_ear()), Act::RightMode, hits);
             choice_row(g, v, lx, row(4), colw, "Язык", if c.en() { "English" } else { "Русский" }, Act::Lang, hits);
             toggle_row(g, v, rx, row(0), colw, "Цветная подсветка", c.glow, Act::Glow, hits);
             toggle_row(g, v, rx, row(1), colw, "Живой остров", c.island, Act::Island, hits);
@@ -130,18 +133,23 @@ pub(super) fn settings_view(g: &Gfx, v: &View, s: &Snapshot, c: &Config, ox: f32
             Some("токен берётся из Git на этом компьютере и никуда не сохраняется".into())
         }
         3 => {
+            toggle_row(g, v, lx, row(0), colw, "Claude Code", c.claude, Act::ClaudeToggle, hits);
+            if !c.claude {
+                g.text_wrap("Claude выключен целиком: нет вкладок «Сессии» и «Спросить Claude», нет кольца лимита, чёлка не читает вход Claude и не обращается к Anthropic. Пользуетесь ChatGPT, Antigravity или другим помощником — оставьте так.", Font::Small, Rect::new(rx, row(0) + 4.0, colw + 8.0, 100.0), rgb(DIM, 1.0));
+                return Some("включить обратно можно здесь же".into());
+            }
             let hooks = if v.ex.hooks_ok { "подключены" } else { "подключить" };
-            choice_row(g, v, lx, row(0), colw, "Сессии Claude", hooks, Act::Hooks, hits);
-            toggle_row(g, v, lx, row(1), colw, "Разрешать из чёлки", v.ex.perm_on, Act::PermToggle, hits);
+            choice_row(g, v, lx, row(1), colw, "Сессии Claude", hooks, Act::Hooks, hits);
+            toggle_row(g, v, lx, row(2), colw, "Разрешать из чёлки", v.ex.perm_on, Act::PermToggle, hits);
             let wait = if c.perm_wait == 0 { "выкл".to_string() } else { format!("{} с", c.perm_wait) };
-            choice_row(g, v, lx, row(2), colw, "Ждать ответа", &wait, Act::PermWait, hits);
+            choice_row(g, v, lx, row(3), colw, "Ждать ответа", &wait, Act::PermWait, hits);
             let model = MODELS.iter().find(|(k, _)| *k == c.ask_model).map(|(_, l)| *l).unwrap_or("Sonnet");
             choice_row(g, v, rx, row(0), colw, "Модель чата", model, Act::ModelCycle, hits);
             g.text_wrap("«Разрешать из чёлки»: когда Claude Code спрашивает разрешение, в чёлке появятся кнопки «Разрешить» и «Отклонить». Не ответили за это время — спросит терминал, как обычно.", Font::Small, Rect::new(rx, row(1) + 4.0, colw + 8.0, 80.0), rgb(DIM, 1.0));
             Some("хуки пишутся в ~/.claude/settings.json, рядом — копия прежнего файла".into())
         }
         4 => {
-            let names = ["Спросить Claude", "Задачи", "Выключить микрофон", "Пипетка"];
+            let names = ["Спросить Claude", "Задачи", "Выключить микрофон", "Пипетка", "Терминал", "Буфер обмена"];
             for (i, name) in names.iter().enumerate() {
                 let label = if v.ex.capture == Some(i as u8) { "нажмите сочетание…".to_string() } else { v.ex.keys.get(i).cloned().unwrap_or_default() };
                 let r = Rect::new(lx - 8.0, row(i), body.w + 8.0, 23.0);

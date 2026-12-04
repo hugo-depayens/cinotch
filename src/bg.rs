@@ -42,6 +42,8 @@ pub enum Ev {
     Info(String, String, u32),
     /// Новая версия на месте — перезапуститься.
     Restart,
+    /// Внешний адрес узнан (None — не вышло).
+    PublicIp(Option<String>),
 }
 
 #[derive(Default)]

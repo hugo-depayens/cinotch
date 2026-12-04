@@ -28,6 +28,14 @@ pub struct Media {
     pub art: Option<Arc<Vec<u8>>>,
     /// Меняется с обложкой — ключ кэша картинки.
     pub art_rev: u64,
+    /// Повтор плеера: 0 — нет, 1 — трек, 2 — список; None — плеер не умеет.
+    pub repeat: Option<u8>,
+    /// Наш повтор трека (для плееров без своего): в конце перематываем в начало.
+    pub own_repeat: bool,
+    /// Перемешивание; None — плеер не умеет.
+    pub shuffle: Option<bool>,
+    /// Громкость самой программы 0..1 (как в микшере Windows); None — звука от неё не нашли.
+    pub vol: Option<f32>,
 }
 
 impl Media {
@@ -50,6 +58,10 @@ pub enum Cmd {
     Next,
     Prev,
     Seek(f64),
+    /// По кругу: выкл → список → трек (или наш повтор трека, если плеер не умеет).
+    Repeat,
+    Shuffle,
+    Volume(f32),
 }
 
 pub fn spawn(hwnd: isize) -> (Arc<Mutex<Media>>, Sender<Cmd>) {
@@ -122,16 +134,62 @@ fn run(st: Arc<Mutex<Media>>, rx: Receiver<Cmd>, hwnd: isize) {
     let mut last_key = String::new();
     let mut last_props = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
     let mut rev = 0u64;
+    let mut own_repeat = false;
+    let mut vol_at = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
     loop {
         let session = mgr.GetCurrentSession().ok();
-        // Команды из чёлки.
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        let aumid = session.as_ref().and_then(|s| s.SourceAppUserModelId().ok()).map(|h| h.to_string()).unwrap_or_default();
+        let hints = crate::appvol::exe_hints(&aumid);
+        // Команды из чёлки; громкость при перетаскивании приходит пачкой — берём последнюю.
+        let mut got = rx.recv_timeout(Duration::from_millis(500));
+        if let Ok(Cmd::Volume(_)) = got {
+            while let Ok(next) = rx.try_recv() {
+                match next {
+                    Cmd::Volume(v) => got = Ok(Cmd::Volume(v)),
+                    other => {
+                        got = Ok(other);
+                        break;
+                    }
+                }
+            }
+        }
+        match got {
+            Ok(Cmd::Volume(v)) => {
+                crate::appvol::set(&hints, v);
+                st.lock().unwrap().vol = Some(v);
+                vol_at = Instant::now();
+                notify();
+            }
+            Ok(Cmd::Repeat) => {
+                if let Some(s) = &session {
+                    let info = s.GetPlaybackInfo().ok();
+                    let native = info.as_ref().and_then(|i| i.Controls().ok()).and_then(|c| c.IsRepeatEnabled().ok()).unwrap_or(false);
+                    if native {
+                        let cur = info.as_ref().and_then(|i| i.AutoRepeatMode().ok()).and_then(|r| r.Value().ok()).unwrap_or(windows::Media::MediaPlaybackAutoRepeatMode::None);
+                        use windows::Media::MediaPlaybackAutoRepeatMode as R;
+                        let next = if cur == R::None { R::List } else if cur == R::List { R::Track } else { R::None };
+                        let _ = s.TryChangeAutoRepeatModeAsync(next).and_then(|o| o.join());
+                    } else {
+                        own_repeat = !own_repeat;
+                        st.lock().unwrap().own_repeat = own_repeat;
+                        notify();
+                    }
+                    last_props = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
+                }
+            }
+            Ok(Cmd::Shuffle) => {
+                if let Some(s) = &session {
+                    let on = s.GetPlaybackInfo().ok().and_then(|i| i.IsShuffleActive().ok()).and_then(|r| r.Value().ok()).unwrap_or(false);
+                    let _ = s.TryChangeShuffleActiveAsync(!on).and_then(|o| o.join());
+                }
+            }
             Ok(cmd) => {
                 if let Some(s) = &session {
                     let _ = match cmd {
                         Cmd::Toggle => s.TryTogglePlayPauseAsync().and_then(|o| o.join()),
                         Cmd::Next => s.TrySkipNextAsync().and_then(|o| o.join()),
                         Cmd::Prev => s.TrySkipPreviousAsync().and_then(|o| o.join()),
+                        Cmd::Repeat | Cmd::Shuffle | Cmd::Volume(_) => Ok(false),
                         Cmd::Seek(sec) => {
                             let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
                             let mut m = st.lock().unwrap();
@@ -151,7 +209,7 @@ fn run(st: Arc<Mutex<Media>>, rx: Receiver<Cmd>, hwnd: isize) {
         let Some(s) = session else {
             let mut m = st.lock().unwrap();
             if m.present {
-                *m = Media::default();
+                *m = Media { own_repeat, ..Media::default() };
                 drop(m);
                 last_key.clear();
                 notify();
@@ -199,12 +257,44 @@ fn run(st: Arc<Mutex<Media>>, rx: Receiver<Cmd>, hwnd: isize) {
                 new_props = Some((title, artist, key, art));
             }
         }
-        let app = app_name(&s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default());
+        let app = app_name(&aumid);
+        let repeat = if flag(GlobalSystemMediaTransportControlsSessionPlaybackControls::IsRepeatEnabled) {
+            use windows::Media::MediaPlaybackAutoRepeatMode as R;
+            let r = info.as_ref().and_then(|i| i.AutoRepeatMode().ok()).and_then(|r| r.Value().ok()).unwrap_or(R::None);
+            Some(if r == R::Track { 1 } else if r == R::List { 2 } else { 0 })
+        } else {
+            None
+        };
+        let shuffle = flag(GlobalSystemMediaTransportControlsSessionPlaybackControls::IsShuffleEnabled)
+            .then(|| info.as_ref().and_then(|i| i.IsShuffleActive().ok()).and_then(|r| r.Value().ok()).unwrap_or(false));
+        // Громкость программы — раз в 2 с (её могли поменять в микшере).
+        let vol = (vol_at.elapsed() >= Duration::from_secs(2)).then(|| {
+            vol_at = Instant::now();
+            crate::appvol::get(&hints)
+        });
+        // Наш повтор трека: за секунду до конца — в начало (плеер сам перешёл бы к следующему).
+        if own_repeat && repeat.is_none() && playing && can_seek && dur > 3.0 && pos >= dur - 1.2 {
+            let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
+            let _ = s.TryChangePlaybackPositionAsync(start).and_then(|o| o.join());
+            let mut m = st.lock().unwrap();
+            m.pos = 0.0;
+            m.at = Some(Instant::now());
+            continue;
+        }
 
         {
             let mut m = st.lock().unwrap();
-            if !m.present || m.playing != playing || m.app != app {
+            if !m.present || m.playing != playing || m.app != app || m.repeat != repeat || m.shuffle != shuffle {
                 changed = true;
+            }
+            m.repeat = repeat;
+            m.shuffle = shuffle;
+            m.own_repeat = own_repeat;
+            if let Some(v) = vol {
+                if m.vol != v {
+                    changed = true;
+                }
+                m.vol = v;
             }
             m.present = true;
             m.playing = playing;

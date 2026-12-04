@@ -118,6 +118,10 @@ fn data() -> (Snapshot, Media, Telemetry, Ask) {
         can_prev: true,
         art: Some(Arc::new(COVER.to_vec())),
         art_rev: 1,
+        repeat: Some(2),
+        own_repeat: false,
+        shuffle: Some(false),
+        vol: Some(0.62),
     };
 
     let hist: VecDeque<f32> = (0..60).map(|i| 22.0 + 14.0 * ((i as f32) * 0.35).sin().abs()).collect();
@@ -132,6 +136,14 @@ fn data() -> (Snapshot, Media, Telemetry, Ask) {
         gpu_hist: hist.iter().map(|v| v * 0.6).collect(),
         claude: Some(Claude { five: Some(Window { pct: 23.0, resets_at: t + 3 * 3600 }), week: Some(Window { pct: 41.0, resets_at: t + 3 * 86400 }), captured_at: t }),
         claude_note: None,
+        disks: vec![crate::hw::Disk { root: "C:".into(), free: 182_000_000_000, total: 511_000_000_000 }, crate::hw::Disk { root: "D:".into(), free: 640_000_000_000, total: 1_000_000_000_000 }],
+        cores: (0..16).map(|i| (12.0 + 70.0 * ((i as f32) * 0.9).sin().abs()).min(100.0)).collect(),
+        procs: vec![
+            crate::hw::Proc { name: "chrome".into(), cpu: 9.4, mem: 2_400_000_000, count: 21 },
+            crate::hw::Proc { name: "Code".into(), cpu: 4.1, mem: 1_100_000_000, count: 9 },
+            crate::hw::Proc { name: "Spotify".into(), cpu: 1.2, mem: 380_000_000, count: 5 },
+        ],
+        av: Some(crate::hw::Av { products: vec![("Windows Defender".into(), true)], realtime: Some(true), sig_age: Some(0), threats: Vec::new() }),
     };
 
     let a = Ask {
@@ -167,6 +179,11 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
         ("activity", 1.0, Mode::Ci, 2, false),
         ("media", 1.0, Mode::Media, 0, false),
         ("system", 1.0, Mode::Sys, 0, false),
+        ("system-all", 1.0, Mode::Sys, 0, false),
+        ("system-more", 1.0, Mode::Sys, 0, false),
+        ("system-tiles", 1.0, Mode::Sys, 0, false),
+        ("conns", 1.0, Mode::Dev, 0, false),
+        ("net", 1.0, Mode::Dev, 0, false),
         ("ask", 1.0, Mode::Ask, 0, false),
         ("settings", 1.0, Mode::Ci, 0, true),
         ("profile", 1.0, Mode::Ci, 4, false),
@@ -195,13 +212,16 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
         ("dev", 1.0, Mode::Dev, 0, false),
         ("colors", 1.0, Mode::Dev, 0, false),
         ("clips", 1.0, Mode::Pocket, 0, false),
+        ("clip-sync", 1.0, Mode::Pocket, 0, false),
+        ("clip-pick", 1.0, Mode::Pocket, 0, false),
+        ("term", 1.0, Mode::Term, 0, false),
         ("perm", 1.0, Mode::Claude, 0, false),
     ];
     for (name, x, mode, page, settings) in scenes {
         let eh = ui::panel_h(mode);
         let mut ex = extra(name, now());
         let mut c = c.clone();
-        ex.keys = vec!["Ctrl+Shift+C".into(), "Ctrl+Shift+T".into(), "Ctrl+Alt+M".into(), "Ctrl+Alt+P".into()];
+        ex.keys = vec!["Ctrl+Shift+C".into(), "Ctrl+Shift+T".into(), "Ctrl+Alt+M".into(), "Ctrl+Alt+P".into(), "Ctrl+Alt+T".into(), "Ctrl+B".into()];
         if let Some(i) = ["settings", "settings-tabs", "settings-github", "settings-claude", "settings-keys", "settings-app"].iter().position(|n| *n == name) {
             ex.set_tab = i;
         }
@@ -210,6 +230,10 @@ pub fn render_all(dir: &Path) -> windows::core::Result<()> {
             if step == 3 {
                 c.tabs = ["pocket", "sys", "media", "dev"].iter().map(|s| s.to_string()).collect();
             }
+        }
+        if name == "system-all" || name == "system-more" {
+            c.claude = false;
+            c.sys_tiles = crate::conf::ALL_SYS.iter().map(|s| s.to_string()).collect();
         }
         if name == "settings-keys" {
             ex.capture = Some(2);
@@ -267,30 +291,102 @@ fn extra(name: &str, now: i64) -> ui::Extra {
     ex.battery = Some((76, true));
     ex.mic_muted = Some(false);
     ex.clip_on = true;
-    ex.keys = vec!["Ctrl+Shift+C".into(), "Ctrl+Shift+T".into(), "Ctrl+Alt+M".into(), "Ctrl+Alt+P".into()];
+    ex.keys = vec!["Ctrl+Shift+C".into(), "Ctrl+Shift+T".into(), "Ctrl+Alt+M".into(), "Ctrl+Alt+P".into(), "Ctrl+Alt+T".into(), "Ctrl+B".into()];
     match name {
         "dev" => {
             use crate::tools::Port;
             ex.ports = vec![
-                Port { port: 3000, pid: 1, name: "node.exe".into(), local: true },
-                Port { port: 5173, pid: 2, name: "node.exe".into(), local: true },
-                Port { port: 8000, pid: 3, name: "python.exe".into(), local: false },
-                Port { port: 5432, pid: 4, name: "postgres.exe".into(), local: true },
+                Port { port: 3000, pid: 1, name: "node.exe".into(), local: true, routine: false },
+                Port { port: 5173, pid: 2, name: "node.exe".into(), local: true, routine: false },
+                Port { port: 8000, pid: 3, name: "python.exe".into(), local: false, routine: false },
+                Port { port: 5432, pid: 4, name: "postgres.exe".into(), local: true, routine: false },
             ];
             ex.port_confirm = Some(8000);
         }
-        "colors" => {
+        "system-tiles" => ex.sys_setup = true,
+        "term" => {
+            use crate::term::Kind;
+            let mut input = crate::edit::LineEdit::default();
+            input.set("git st");
+            ex.term = ui::TermView {
+                lines: vec![
+                    (r"cd projects\shop".into(), Kind::Cmd),
+                    ("git pull".into(), Kind::Cmd),
+                    ("Already up to date.".into(), Kind::Out),
+                    ("npm run build".into(), Kind::Cmd),
+                    ("> shop@1.4.0 build".into(), Kind::Out),
+                    ("> vite build".into(), Kind::Out),
+                    ("vite v5.4.2 building for production...".into(), Kind::Out),
+                    ("✓ 412 modules transformed.".into(), Kind::Out),
+                    ("dist/index.html                0.46 kB".into(), Kind::Out),
+                    ("dist/assets/index-4f1c.js    182.30 kB │ gzip: 58.12 kB".into(), Kind::Out),
+                    ("✓ built in 3.41s".into(), Kind::Out),
+                    (format!("готово за {}", crate::util::dec1(4.2)), Kind::Info),
+                    ("ping 8.8.8.8 -n 1".into(), Kind::Cmd),
+                    (d("Ответ от 8.8.8.8: число байт=32 время=24мс TTL=117").into(), Kind::Out),
+                ],
+                total: 14,
+                scroll: 0,
+                cwd: r"~\projects\shop".into(),
+                running: false,
+                secs: 0.0,
+                input,
+                ghost: Some("git status".into()),
+                chips: vec![("git status".into(), "что изменено".into()), ("git stash".into(), "убрать изменения в сторону".into()), ("git switch".into(), "перейти на ветку".into())],
+                shell: "PowerShell 7",
+            };
+        }
+        "system-all" | "system-more" => {
+            ex.sys_scroll = if name == "system-more" { 2 } else { 0 };
+            ex.vpn = Some("WireGuard".into());
+            ex.uptime = 3 * 86400 + 4 * 3600;
+        }
+        "conns" => {
+            use crate::net::Conn;
             ex.dev_tab = 1;
+            let c = |name: &str, remote: &str, rport: u16, count: u32, lan: bool| Conn { name: name.into(), pid: 1, remote: remote.into(), rport, count, lan, routine: false };
+            ex.conns = vec![
+                c("chrome.exe", "142.250.74.110", 443, 14, false),
+                c("Telegram.exe", "149.154.167.51", 443, 3, false),
+                c("node.exe", "192.168.1.20", 5432, 2, true),
+                c("Code.exe", "140.82.112.21", 443, 2, false),
+                c("ssh.exe", "203.0.113.7", 22, 1, false),
+            ];
+            ex.net_filter = String::new();
+        }
+        "net" => {
+            use crate::net::Adapter;
+            ex.dev_tab = 2;
+            ex.lan_ip = Some("192.168.1.34".into());
+            ex.vpn = Some("WireGuard".into());
+            ex.adapters = vec![
+                Adapter { name: "WireGuard".into(), desc: "WireGuard Tunnel".into(), ipv4: vec!["10.8.0.2".into()], vpn: true, ..Default::default() },
+                Adapter { name: "Wi-Fi".into(), desc: "Wi-Fi 6".into(), ipv4: vec!["192.168.1.34".into()], gateway: Some("192.168.1.1".into()), dns: vec!["192.168.1.1".into()], mbps: 866, wifi: true, ..Default::default() },
+            ];
+        }
+        "colors" => {
+            ex.dev_tab = 3;
             ex.colors = ["#D97757", "#58A6FF", "#3FB950", "#F0F3F6", "#0B0B0D", "#A371F7"].iter().map(|s| s.to_string()).collect();
         }
         "clips" => {
             ex.pocket_tab = 3;
-            ex.clips = vec![
-                ("https://example.com/docs/getting-started".into(), now - 30),
-                ("cargo build --release".into(), now - 300),
-                (d("Встреча перенесена на четверг, 15:00").into(), now - 1500),
-                ("#58A6FF".into(), now - 4000),
-            ];
+            ex.clips = demo_clips(now);
+            ex.clip_sync = true;
+        }
+        "clip-pick" => {
+            ex.pocket_tab = 3;
+            ex.clips = demo_clips(now);
+            ex.clip_sel = Some(1);
+        }
+        "clip-sync" => {
+            ex.pocket_tab = 3;
+            ex.clip_setup = true;
+            ex.clip_sync = true;
+            ex.clip_code = "k7pm-x3dq-9vht".into();
+            ex.clip_peers = vec!["192.168.1.50".into(), "server.local".into()];
+            ex.lan_ip = Some("192.168.1.34".into());
+            ex.host = "LAPTOP".into();
+            ex.clip_status = Some("общий буфер включён · порт 47821".into());
         }
         "sessions" | "perm" => {
             if name == "perm" {
@@ -389,6 +485,7 @@ const DEMO: &[(&str, &str)] = &[
     ("Готово:\n\n⟦ok|Папка: ~\\Desktop\\Скрипты⟧\n⟦ok|Файл: ~\\Desktop\\Скрипты\\clean-temp.ps1⟧\n\nСкрипт **удаляет файлы старше 7 дней** из `%TEMP%`:\n\n```powershell\nGet-ChildItem $env:TEMP -Recurse |\n  Where-Object LastWriteTime -lt (Get-Date).AddDays(-7) |\n  Remove-Item -Recurse -ErrorAction SilentlyContinue\n```", "Done:\n\n⟦ok|Folder: ~\\Desktop\\Scripts⟧\n⟦ok|File: ~\\Desktop\\Scripts\\clean-temp.ps1⟧\n\nThe script **deletes files older than 7 days** from `%TEMP%`:\n\n```powershell\nGet-ChildItem $env:TEMP -Recurse |\n  Where-Object LastWriteTime -lt (Get-Date).AddDays(-7) |\n  Remove-Item -Recurse -ErrorAction SilentlyContinue\n```"),
     ("отчёт-ноябрь.pdf и ещё 2", "report-november.pdf and 2 more"),
     ("Встреча перенесена на четверг, 15:00", "Meeting moved to Thursday, 3 pm"),
+    ("Ответ от 8.8.8.8: число байт=32 время=24мс TTL=117", "Reply from 8.8.8.8: bytes=32 time=24ms TTL=117"),
     ("Разрешить запуск cargo test?", "Allow running cargo test?"),
     ("Сделай тёмную тему для настроек", "Add a dark theme to settings"),
     ("Обнови README под новый релиз", "Update the README for the new release"),
@@ -412,3 +509,32 @@ const DEMO: &[(&str, &str)] = &[
     ("Claude ждёт разрешения", "Claude needs permission"),
     ("api · Разрешить запуск cargo test?", "api · Allow running cargo test?"),
 ];
+
+/// Пример истории буфера: текст, картинка, файлы, пришедшее по RDP и из виртуалки.
+fn demo_clips(now: i64) -> Vec<crate::clip::Clip> {
+    use crate::clip::{Clip, ClipData};
+    // Картинка 64×40: градиент, DIB 32 бита снизу вверх.
+    let (w, h) = (64u32, 40u32);
+    let mut dib = vec![0u8; 40];
+    dib[0] = 40;
+    dib[4..8].copy_from_slice(&w.to_le_bytes());
+    dib[8..12].copy_from_slice(&h.to_le_bytes());
+    dib[12] = 1;
+    dib[14] = 32;
+    for y in 0..h {
+        for x in 0..w {
+            dib.extend_from_slice(&[(255 * x / w) as u8, (120 + 100 * y / h) as u8, 210, 255]);
+        }
+    }
+    let (bmp, w, h) = crate::clip::dib_to_bmp(&dib).unwrap();
+    let c = |data, ago, src: &str| Clip { data, at: now - ago, src: src.into() };
+    vec![
+        c(ClipData::Text("https://example.com/docs/getting-started".into()), 30, ""),
+        c(ClipData::Image { bmp: std::sync::Arc::new(bmp), w, h, id: 7 }, 90, "RDP"),
+        c(ClipData::Text("Get-Service | Where Status -eq Running".into()), 120, "RDP"),
+        c(ClipData::Files(vec![r"C:\Users\demo\Desktop\report.pdf".into(), r"C:\Users\demo\Desktop\logo.png".into()]), 200, "VirtualBox"),
+        c(ClipData::Text("cargo build --release".into()), 300, ""),
+        c(ClipData::Text(d("Встреча перенесена на четверг, 15:00").into()), 1500, "VirtualBox"),
+        c(ClipData::Text("#58A6FF".into()), 4000, ""),
+    ]
+}

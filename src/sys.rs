@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use windows::core::{s, w, PCWSTR};
@@ -67,12 +67,27 @@ pub struct Telemetry {
     pub claude: Option<Claude>,
     /// Почему лимиты сейчас не обновляются (для подписи в панели).
     pub claude_note: Option<String>,
+    /// По выбору в «Системе»: диски, ядра, программы, антивирус.
+    pub disks: Vec<crate::hw::Disk>,
+    pub cores: Vec<f32>,
+    pub procs: Vec<crate::hw::Proc>,
+    pub av: Option<crate::hw::Av>,
 }
+
+/// Что ещё собирать (биты в SysShared::want).
+pub const WANT_DISKS: u32 = 1;
+pub const WANT_CORES: u32 = 2;
+pub const WANT_PROCS: u32 = 4;
+pub const WANT_AV: u32 = 8;
 
 pub struct SysShared {
     pub t: Mutex<Telemetry>,
     /// Видеокарту опрашиваем только при открытой панели — иначе NVML будит спящую дискретку.
     pub want_gpu: AtomicBool,
+    /// Claude выключен — не читаем его вход и не спрашиваем Anthropic о лимитах.
+    pub want_claude: AtomicBool,
+    /// Биты WANT_*: диски, ядра и программы — только при открытой «Системе», антивирус — всегда, если включён.
+    pub want: AtomicU32,
 }
 
 pub fn usage_path() -> PathBuf {
@@ -428,14 +443,35 @@ fn push(h: &mut VecDeque<f32>, v: f32) {
 }
 
 pub fn spawn() -> Arc<SysShared> {
-    let sh = Arc::new(SysShared { t: Mutex::new(Telemetry::default()), want_gpu: AtomicBool::new(false) });
+    let sh = Arc::new(SysShared { t: Mutex::new(Telemetry::default()), want_gpu: AtomicBool::new(false), want_claude: AtomicBool::new(crate::conf::load().0.claude), want: AtomicU32::new(0) });
     let s2 = sh.clone();
     std::thread::spawn(move || run(s2));
+    let s3 = sh.clone();
+    std::thread::spawn(move || av_loop(s3));
     sh
+}
+
+/// Антивирус: раз в 10 минут (первый раз — через 20 с после запуска), если включено.
+fn av_loop(sh: Arc<SysShared>) {
+    std::thread::sleep(Duration::from_secs(20));
+    loop {
+        if sh.want.load(Ordering::Relaxed) & WANT_AV != 0 {
+            if let Some(a) = crate::hw::av_scan() {
+                sh.t.lock().unwrap().av = Some(a);
+            }
+            std::thread::sleep(Duration::from_secs(600));
+        } else {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
 }
 
 fn run(sh: Arc<SysShared>) {
     let thermal = Thermal::new();
+    let mut cores: Option<crate::hw::Cores> = None;
+    let mut procs = crate::hw::ProcSampler::default();
+    let mut disks_at = 0i64;
+    let mut procs_at = 0i64;
     let mut nvml: Option<Nvml> = None;
     let mut nvml_tried = false;
     let mut prev = (0u64, 0u64);
@@ -476,7 +512,7 @@ fn run(sh: Arc<SysShared>) {
         let tick = now();
         let every = if sh.want_gpu.load(Ordering::Relaxed) { 30 } else { 120 };
         let mut note: Option<Option<String>> = None;
-        if tick - usage_at >= every {
+        if tick - usage_at >= every && sh.want_claude.load(Ordering::Relaxed) {
             usage_at = tick;
             // Вход истекает или истёк, а приложение Claude открыто — пробуем тихо освежить (не чаще раза в 30 мин).
             if let Some((_, exp)) = oauth_token() {
@@ -511,8 +547,39 @@ fn run(sh: Arc<SysShared>) {
             None
         };
 
+        // Подробности — только пока «Система» открыта и плитка выбрана.
+        let open = sh.want_gpu.load(Ordering::Relaxed);
+        let want = if open { sh.want.load(Ordering::Relaxed) } else { 0 };
+        let disks = (want & WANT_DISKS != 0 && tick - disks_at >= 20).then(|| {
+            disks_at = tick;
+            crate::hw::disks()
+        });
+        let core_load = if want & WANT_CORES != 0 {
+            if cores.is_none() {
+                cores = crate::hw::Cores::new();
+            }
+            cores.as_ref().map(|c| c.read())
+        } else {
+            None
+        };
+        let top = (want & WANT_PROCS != 0 && tick - procs_at >= 2).then(|| {
+            procs_at = tick;
+            let mut v = procs.sample();
+            v.truncate(8);
+            v
+        });
+
         {
             let mut t = sh.t.lock().unwrap();
+            if let Some(d) = disks {
+                t.disks = d;
+            }
+            if let Some(c) = core_load {
+                t.cores = c;
+            }
+            if let Some(p) = top {
+                t.procs = p;
+            }
             t.cpu_load = load;
             push(&mut t.cpu_hist, load);
             t.cpu_temp = temp;

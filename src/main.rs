@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! CiNotch — чёлка под камерой: статусы GitHub Actions и коммиты организации.
 #![windows_subsystem = "windows"]
 
@@ -21,6 +22,12 @@ mod snapshot;
 mod pocket;
 mod sys;
 mod tools;
+mod net;
+mod hw;
+mod appvol;
+mod clipsync;
+mod clip;
+mod term;
 mod notes;
 mod tg;
 mod ui;
@@ -49,6 +56,8 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const TIMER: usize = 1;
+/// Повтор чтения буфера обмена (RDP, виртуалки).
+const TIMER_CLIP: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Повторный запуск (ярлык на рабочем столе) просит уже работающую копию раскрыться.
 const WM_APP_SHOW: u32 = 0x8000 + 2;
@@ -67,6 +76,8 @@ const HOTKEY_ARROW: i32 = 4;
 /// Микрофон вкл/выкл и пипетка.
 const HOTKEY_MIC: i32 = 8;
 const HOTKEY_PICK: i32 = 9;
+const HOTKEY_TERM: i32 = 10;
+const HOTKEY_CLIP: i32 = 11;
 const ARROWS: [VIRTUAL_KEY; 4] = [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN];
 
 /// Имя exe процесса, которому принадлежит окно (в нижнем регистре).
@@ -310,10 +321,45 @@ struct App {
     ports: Vec<tools::Port>,
     ports_at: Option<Instant>,
     port_confirm: Option<(u16, Instant)>,
+    /// Соединения и адаптеры (когда опрошены), внешний адрес («…» — узнаём), фильтр, прокрутка, выбор разделов.
+    conns: Vec<net::Conn>,
+    conns_at: Option<Instant>,
+    adapters: Vec<net::Adapter>,
+    adapters_at: Option<Instant>,
+    public_ip: Option<String>,
+    /// Последнее известное: (название VPN, системный прокси); None — ещё не смотрели.
+    vpn_state: Option<(Option<String>, Option<String>)>,
+    /// Самая свежая находка антивируса, о которой уже сказали.
+    av_seen: Option<i64>,
+    sys_setup: bool,
+    /// Тянут полосу громкости программы: (полоса, значение).
+    vol_drag: Option<(gfx::Rect, f32)>,
+    sys_scroll: usize,
+    sys_wheel: i32,
+    net_filter: String,
+    dev_scroll: usize,
+    dev_wheel: i32,
+    dev_setup: bool,
     colors: Vec<String>,
     mic_muted: Option<bool>,
     /// История буфера — только в памяти.
-    clips: Vec<(String, i64)>,
+    clips: Vec<clip::Clip>,
+    /// Открыли сочетанием: выбор стрелками и вставка в прежнее окно.
+    clip_pick: Option<usize>,
+    /// Номер содержимого буфера, которое уже прочли (подстраховка, если уведомление не пришло).
+    clip_seq: u32,
+    clip_seq_at: Instant,
+    term: term::Term,
+    /// Подсказки терминала считаются, только когда меняется набранное или папка.
+    term_sugg: (String, Option<String>, Vec<(String, String)>),
+    /// Повторы чтения буфера, когда он занят (RDP, виртуалки).
+    clip_tries: u8,
+    /// Текст, который мы сами положили из общего буфера, и от кого — не отправлять обратно.
+    clip_echo: Option<(String, String)>,
+    clip_net: Option<clipsync::Sync>,
+    clip_setup: bool,
+    /// Состояние общего буфера для подвала (ошибка, «отправлено на 1 из 2»).
+    clip_status: Arc<Mutex<Option<String>>>,
     /// Плитки, календарь, уведомления, новая версия.
     bg: Arc<bg::BgShared>,
     updating: bool,
@@ -404,8 +450,11 @@ fn monitors() -> Vec<Mon> {
     out.into_iter().map(|(_, m)| m).collect()
 }
 
+const DEFENDER_URL: &str = "windowsdefender://threat/";
+
 fn open_url(url: &str) {
-    if url.starts_with("https://") || url.starts_with("http://localhost:") {
+    // Плюс журнал защиты Windows (остров о находке Defender).
+    if url.starts_with("https://") || url.starts_with("http://localhost:") || url == DEFENDER_URL {
         unsafe {
             ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
         }
@@ -592,6 +641,7 @@ impl App {
             hooks::SessState::Done => 2,
             hooks::SessState::Ended => 3,
         };
+        let term_v = self.term_view();
         ui::Extra {
             island: self.island.as_ref().map(|i| i.0.clone()),
             isl: self.isl.clamp(0.0, 1.15),
@@ -625,17 +675,42 @@ impl App {
             capture: self.capture,
             keys: {
                 let c = self.cfg();
-                [c.hotkey, c.todo_hotkey, c.mic_hotkey, c.picker_hotkey].iter().map(|k| if k.is_empty() { "выкл".to_string() } else { hotkey_label(k) }).collect()
+                [c.hotkey, c.todo_hotkey, c.mic_hotkey, c.picker_hotkey, c.term_hotkey, c.clip_hotkey].iter().map(|k| if k.is_empty() { "выкл".to_string() } else { hotkey_label(k) }).collect()
             },
             perm_on: self.perm_ok,
             update: self.update.clone(),
             dev_tab: self.dev_tab,
             ports: self.ports.clone(),
             port_confirm: self.port_confirm.filter(|(_, t)| t.elapsed() < Duration::from_secs(4)).map(|(p, _)| p),
+            conns: self.conns.clone(),
+            adapters: self.adapters.clone(),
+            lan_ip: net::lan_ip(&self.adapters),
+            public_ip: self.public_ip.clone(),
+            net_filter: match &self.edit {
+                Some((EditTarget::NetFilter, e)) => e.text(),
+                _ => self.net_filter.clone(),
+            },
+            dev_scroll: self.dev_scroll,
+            dev_setup: self.dev_setup,
+            sys_setup: self.sys_setup,
+            sys_scroll: self.sys_scroll,
+            vpn: self.vpn_state.as_ref().and_then(|s| s.0.clone()),
+            proxy: self.vpn_state.as_ref().and_then(|s| s.1.clone()),
+            uptime: unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } / 1000,
+            ask_on: self.cfg().tab_on("ask"),
+            vol_drag: self.vol_drag.map(|(_, f)| f),
+            term: term_v,
             colors: self.colors.clone(),
             mic_muted: self.mic_muted,
             clips: self.clips.clone(),
-            clip_on: self.cfg().clipboard,
+            clip_sel: self.clip_pick,
+            clip_on: self.cfg().clipboard || self.cfg().clip_sync,
+            clip_setup: self.clip_setup,
+            clip_sync: self.cfg().clip_sync,
+            clip_code: self.cfg().clip_code,
+            clip_peers: self.cfg().clip_peers,
+            clip_status: self.clip_status.lock().unwrap().clone(),
+            host: std::env::var("COMPUTERNAME").unwrap_or_default(),
             tiles: self.bg.tiles.lock().unwrap().clone(),
             meeting: self.bg.next.lock().unwrap().clone(),
             updating: self.updating,
@@ -645,6 +720,52 @@ impl App {
     }
 
     /// Показать «остров» на `secs` секунд.
+    /// VPN или прокси включились/отключились — короткий остров (если не выключено).
+    fn vpn_check(&mut self) {
+        let cur = (net::vpn_name(&self.adapters), net::proxy());
+        let prev = self.vpn_state.replace(cur.clone());
+        let Some(prev) = prev else { return };
+        if prev == cur || !self.cfg().vpn_alerts {
+            return;
+        }
+        let (on, title, sub) = match (&cur, &prev) {
+            ((Some(n), _), (None, _)) => (true, "VPN включён".to_string(), n.clone()),
+            ((None, _), (Some(n), _)) => (false, "VPN отключён".to_string(), n.clone()),
+            ((_, Some(p)), (_, None)) => (true, "Прокси включён".to_string(), p.clone()),
+            ((_, None), (_, Some(_))) => (false, "Прокси отключён".to_string(), "прямое подключение".to_string()),
+            _ => return,
+        };
+        let color = if on { 0x56d364 } else { 0x8b949e };
+        self.notify(IslandView { icon: "\u{E705}".into(), color, title, sub, ..Default::default() }, 4.0, IslandAct::None);
+    }
+
+    /// Defender нашёл что-то новое — красный остров, щелчок открывает журнал защиты.
+    fn av_check(&mut self) {
+        let fresh: Vec<hw::Threat> = {
+            let t = self.sys.t.lock().unwrap();
+            let Some(av) = &t.av else { return };
+            let newest = av.threats.iter().map(|x| x.at).max().unwrap_or(0);
+            let seen = match self.av_seen {
+                Some(s) => s,
+                // Первая проверка после запуска: старое не показываем, только последние 15 минут.
+                None => util::now() - 15 * 60,
+            };
+            if self.av_seen.is_some_and(|s| s >= newest) {
+                return;
+            }
+            self.av_seen = Some(newest.max(seen));
+            av.threats.iter().filter(|x| x.at > seen).cloned().collect()
+        };
+        if fresh.is_empty() || !self.cfg().av_alerts {
+            return;
+        }
+        let t = &fresh[0];
+        let title = if fresh.len() > 1 { format!("Антивирус: находок {}", fresh.len()) } else { "Антивирус нашёл угрозу".to_string() };
+        let what = if t.name.is_empty() { t.file.clone() } else { t.name.clone() };
+        let sub = if t.done { format!("{what} · обезврежено") } else { format!("{what} · нужно решение") };
+        self.notify(IslandView { icon: "\u{EA18}".into(), color: 0xff7b72, title, sub, ..Default::default() }, 12.0, IslandAct::Url(DEFENDER_URL.into()));
+    }
+
     fn notify(&mut self, v: IslandView, secs: f32, act: IslandAct) {
         if !self.cfg().island {
             return;
@@ -728,7 +849,7 @@ impl App {
             30
         } else if active || sending || (self.mode == Mode::Ask && self.ask.st.lock().unwrap().running) {
             40
-        } else if self.mode == Mode::Ask && self.focus {
+        } else if self.typing() && self.focus {
             250
         } else if self.drag.is_some() || (playing && self.target > 0.5 && self.mode == Mode::Media) {
             50
@@ -762,6 +883,7 @@ impl App {
         self.pull_target = 0.0;
         self.reach_target = 0.0;
         self.edit = None;
+        self.clip_pick = None;
         if self.focus {
             self.set_focusable(false);
         }
@@ -798,6 +920,75 @@ impl App {
         self.fg_open = unsafe { GetForegroundWindow() }.0 as isize;
     }
 
+    /// Вкладки с полем ввода, которое держит клавиатуру, пока панель открыта.
+    fn typing(&self) -> bool {
+        matches!(self.mode, Mode::Ask | Mode::Term) || (self.clip_pick.is_some() && self.mode == Mode::Pocket)
+    }
+
+    /// Терминал: панель раскрыта, клавиатура — в строку команды.
+    fn open_term(&mut self) {
+        if self.hidden {
+            self.hidden = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        self.edit = None;
+        self.mode = Mode::Term;
+        self.settings = false;
+        self.target = 1.0;
+        self.peek_until = None;
+        self.hover_since = None;
+        self.set_focusable(true);
+        self.fg_open = unsafe { GetForegroundWindow() }.0 as isize;
+    }
+
+    fn term_view(&mut self) -> ui::TermView {
+        if self.mode != Mode::Term {
+            return ui::TermView::default();
+        }
+        let s = self.term.st.lock().unwrap();
+        let text = s.input.text();
+        let key = format!("{text}\u{1}{}\u{1}{}", s.cwd.display(), s.history.len());
+        if self.term_sugg.0 != key {
+            let exes = s.exes.lock().unwrap();
+            let (ghost, chips) = term::suggest(&text, &s.cwd, &s.history, &exes);
+            self.term_sugg = (key, ghost, chips);
+        }
+        let n = s.lines.len();
+        let end = n.saturating_sub(s.scroll);
+        let start = end.saturating_sub(40);
+        ui::TermView {
+            lines: s.lines[start..end].to_vec(),
+            total: n,
+            scroll: s.scroll,
+            cwd: term::short_cwd(&s.cwd),
+            running: s.running.is_some(),
+            secs: s.started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0),
+            input: s.input.clone(),
+            ghost: self.term_sugg.1.clone(),
+            chips: self.term_sugg.2.clone(),
+            shell: term::shell_name(),
+        }
+    }
+
+    fn term_scroll(&mut self, rows: i64) {
+        let mut s = self.term.st.lock().unwrap();
+        let max = s.lines.len().saturating_sub(5) as i64;
+        s.scroll = (s.scroll as i64 + rows).clamp(0, max.max(0)) as usize;
+    }
+
+    /// Tab: дописать серую подсказку.
+    fn term_complete(&mut self) {
+        let text = self.term.st.lock().unwrap().input.text();
+        let ghost = self.term_sugg.1.clone().or_else(|| term::suggest(&text, &self.term.st.lock().unwrap().cwd.clone(), &[], &[]).0);
+        if let Some(gh) = ghost.filter(|g| g.to_lowercase().starts_with(&text.to_lowercase())) {
+            let mut s = self.term.st.lock().unwrap();
+            s.input.set(&gh);
+            s.hist_pos = None;
+        }
+    }
+
     /// Горячая клавиша задач: «Карман» → «Задачи», курсор сразу в поле новой задачи.
     fn open_tasks(&mut self) {
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
@@ -813,16 +1004,45 @@ impl App {
         self.fg_open = fg;
     }
 
+    /// Сочетание буфера: история открыта, стрелки выбирают, Enter вставляет туда, где были.
+    fn open_clips(&mut self) {
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        if self.hidden {
+            self.hidden = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        self.on_clipboard();
+        self.switch(Mode::Pocket);
+        self.pocket_tab = 3;
+        self.clip_setup = false;
+        self.clip_pick = Some(0);
+        self.set_focusable(true);
+        self.fg_open = fg;
+    }
+
+    /// Вставить выбранное в прежнее окно.
+    fn clip_paste(&mut self, i: usize) {
+        let Some(c) = self.clips.get(i).cloned() else { return };
+        let fg = self.fg_open;
+        self.clip_pick = None;
+        clip::write(self.hwnd, &c.data);
+        self.collapse();
+        clip::paste_into(fg);
+    }
+
     /// Горячие клавиши из настроек: спросить, задачи, микрофон, пипетка. Пустая строка — выключена.
     /// Возвращает те, что не удалось занять.
     fn register_keys(&mut self) -> Vec<String> {
         let c = self.cfg();
         let mut busy = Vec::new();
-        for (id, hk) in [(HOTKEY_ASK, &c.hotkey), (HOTKEY_TODO, &c.todo_hotkey), (HOTKEY_MIC, &c.mic_hotkey), (HOTKEY_PICK, &c.picker_hotkey)] {
+        for (id, hk) in [(HOTKEY_ASK, &c.hotkey), (HOTKEY_TODO, &c.todo_hotkey), (HOTKEY_MIC, &c.mic_hotkey), (HOTKEY_PICK, &c.picker_hotkey), (HOTKEY_TERM, &c.term_hotkey), (HOTKEY_CLIP, &c.clip_hotkey)] {
             unsafe {
                 let _ = UnregisterHotKey(Some(self.hwnd), id);
             }
-            if hk.is_empty() || self.capture.is_some() {
+            // Без Claude сочетание «Спросить Claude» свободно для других программ.
+            if hk.is_empty() || self.capture.is_some() || (id == HOTKEY_ASK && !c.claude) || (id == HOTKEY_TERM && !c.tab_on("term")) || (id == HOTKEY_CLIP && !c.clipboard) {
                 continue;
             }
             match parse_hotkey(hk) {
@@ -850,7 +1070,7 @@ impl App {
     fn end_capture(&mut self) {
         if self.capture.take().is_some() {
             self.register_keys();
-            if self.focus && self.mode != Mode::Ask {
+            if self.focus && !self.typing() {
                 self.set_focusable(false);
             }
         }
@@ -894,7 +1114,9 @@ impl App {
             0 => c.hotkey = combo.clone(),
             1 => c.todo_hotkey = combo.clone(),
             2 => c.mic_hotkey = combo.clone(),
-            _ => c.picker_hotkey = combo.clone(),
+            3 => c.picker_hotkey = combo.clone(),
+            4 => c.term_hotkey = combo.clone(),
+            _ => c.clip_hotkey = combo.clone(),
         });
         self.end_capture();
         let busy = self.register_keys();
@@ -923,6 +1145,26 @@ impl App {
         self.colors.truncate(8);
         let col = (r as u32) << 16 | (g as u32) << 8 | b as u32;
         self.notify(IslandView { icon: "\u{E790}".into(), color: col, title: format!("{hex} скопирован"), sub: format!("rgb({r}, {g}, {b})"), ..Default::default() }, 2.5, IslandAct::Mode(Mode::Dev));
+    }
+
+    /// Внешний адрес — по нажатию, одним запросом к api.ipify.org.
+    fn public_ip_fetch(&mut self) {
+        if self.public_ip.as_deref() == Some("…") {
+            return;
+        }
+        self.public_ip = Some("…".into());
+        let (bg, hwnd) = (self.bg.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let ip = http::Http::new()
+                .and_then(|h| h.get("https://api.ipify.org", &[]).ok())
+                .filter(|r| r.status == 200)
+                .map(|r| String::from_utf8_lossy(&r.body).trim().to_string())
+                .filter(|s| !s.is_empty() && s.len() < 64 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':'));
+            bg.events.lock().unwrap().push(bg::Ev::PublicIp(ip));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), bg::WM_APP_BG, WPARAM(0), LPARAM(0));
+            }
+        });
     }
 
     /// «Проверить обновления»; если новая версия уже известна — скачать, проверить и перезапуститься.
@@ -1011,6 +1253,12 @@ impl App {
                     self.updating = false;
                     self.notify(IslandView { icon: "\u{E946}".into(), color, title, sub, ..Default::default() }, 5.0, IslandAct::None);
                 }
+                bg::Ev::PublicIp(ip) => {
+                    if ip.is_none() {
+                        self.notify(IslandView { icon: "\u{E7BA}".into(), color: 0xd29922, title: "Не получилось узнать внешний IP".into(), sub: "нет связи".into(), ..Default::default() }, 2.5, IslandAct::None);
+                    }
+                    self.public_ip = ip;
+                }
                 bg::Ev::Restart => {
                     let _ = std::process::Command::new(install::installed_exe()).arg("--updated").spawn();
                     unsafe {
@@ -1059,15 +1307,109 @@ impl App {
         }
     }
 
-    /// Буфер обмена изменился: текст — в историю (кроме помеченного как секретный).
+    /// Буфер обмена изменился: текст — в историю (кроме помеченного как секретный) и своим компьютерам.
     fn on_clipboard(&mut self) {
-        if !self.cfg().clipboard {
+        let c = self.cfg();
+        if !c.clipboard && !c.clip_sync {
             return;
         }
-        let Some(text) = tools::clipboard_for_history(self.hwnd) else { return };
-        self.clips.retain(|(t, _)| *t != text);
-        self.clips.insert(0, (text, util::now()));
-        self.clips.truncate(20);
+        self.clip_seq = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        let (data, mut src) = match clip::read(self.hwnd) {
+            clip::ClipRead::Got(d, s) => (d, s),
+            clip::ClipRead::Skip => {
+                self.clip_tries = 0;
+                return;
+            }
+            clip::ClipRead::Busy => {
+                // RDP и виртуалки отдают текст с задержкой — пробуем ещё до 8 раз через 250 мс.
+                if self.clip_tries < 8 {
+                    self.clip_tries += 1;
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_CLIP, 250, None);
+                    }
+                } else {
+                    self.clip_tries = 0;
+                }
+                return;
+            }
+        };
+        self.clip_tries = 0;
+        let text = match &data {
+            clip::ClipData::Text(t) => Some(t.clone()),
+            _ => None,
+        };
+        let echo = self.clip_echo.take();
+        let from_peer = echo.as_ref().is_some_and(|(t, _)| Some(t) == text.as_ref());
+        if let Some((_, who)) = echo.filter(|_| from_peer) {
+            src = who;
+        }
+        if c.clipboard {
+            // Повтор того же — наверх; источник не теряем.
+            if let Some(i) = self.clips.iter().position(|x| x.data == data) {
+                let old = self.clips.remove(i);
+                if src.is_empty() {
+                    src = old.src;
+                }
+            }
+            self.clips.insert(0, clip::Clip { data, at: util::now(), src });
+            // Картинки тяжёлые: держим пять последних.
+            let mut imgs = 0;
+            self.clips.retain(|x| {
+                if matches!(x.data, clip::ClipData::Image { .. }) {
+                    imgs += 1;
+                    imgs <= 5
+                } else {
+                    true
+                }
+            });
+            self.clips.truncate(30);
+        }
+        // Своим компьютерам — только текст, скопированный здесь (не пришедший от них же).
+        let Some(text) = text else { return };
+        if let Some(net) = &self.clip_net {
+            if !from_peer && !c.clip_peers.is_empty() && text.len() <= 256 * 1024 {
+                let status = self.clip_status.clone();
+                clipsync::send(net.key, c.clip_peers.clone(), text, move |ok, n| {
+                    let t = util::clock(util::now(), util::now(), util::tz_offset());
+                    *status.lock().unwrap() = Some(if ok == n { format!("общий буфер: отправлено ({ok}) · {t}") } else { format!("общий буфер: дошло {ok} из {n} — другой компьютер выключен или CiNotch там не запущен · {t}") });
+                });
+            }
+        }
+    }
+
+    /// Общий буфер: включить приём по настройкам (или выключить).
+    fn clip_net_apply(&mut self) {
+        let c = self.cfg();
+        let key = if c.clip_sync { clipsync::derive(&c.clip_code) } else { None };
+        if self.clip_net.as_ref().map(|n| n.key) == key {
+            return;
+        }
+        self.clip_net = None;
+        let Some(key) = key else {
+            *self.clip_status.lock().unwrap() = (c.clip_sync).then(|| "общий буфер: задайте код (не короче 6 знаков)".to_string());
+            return;
+        };
+        match clipsync::start(key, self.hwnd.0 as isize) {
+            Ok(n) => {
+                self.clip_net = Some(n);
+                *self.clip_status.lock().unwrap() = Some(format!("общий буфер включён · порт {}", clipsync::PORT));
+            }
+            Err(e) => *self.clip_status.lock().unwrap() = Some(format!("общий буфер: {e}")),
+        }
+    }
+
+    /// Пришло с другого своего компьютера — кладём в буфер и коротко показываем.
+    fn on_clip_net(&mut self) {
+        let got: Vec<(String, String)> = match &self.clip_net {
+            Some(n) => std::mem::take(&mut *n.inbox.lock().unwrap()),
+            None => return,
+        };
+        let Some((from, text)) = got.into_iter().last() else { return };
+        let who = if from.is_empty() { "другой компьютер".to_string() } else { from };
+        self.clip_echo = Some((text.clone(), who.clone()));
+        copy_text(self.hwnd, &text);
+        let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.notify(IslandView { icon: "\u{E8C8}".into(), color: 0x58a6ff, title: format!("Буфер с {who}"), sub: line, ..Default::default() }, 2.2, IslandAct::None);
     }
 
     /// Мастер первого запуска: держим панель открытой на первом шаге.
@@ -1083,7 +1425,7 @@ impl App {
     fn first_tab(&mut self) {
         let c = self.cfg();
         if !ui::mode_on(&c, self.mode) {
-            if let Some(t) = ui::TABS.iter().find(|t| c.tab_on(t.1) && t.0 != Mode::Ask) {
+            if let Some(t) = ui::TABS.iter().find(|t| c.tab_on(t.1) && t.0 != Mode::Ask && t.0 != Mode::Term) {
                 self.mode = t.0;
             } else if c.tab_on("ask") {
                 self.mode = Mode::Ask;
@@ -1125,7 +1467,12 @@ impl App {
                     return;
                 }
                 Mode::Dev => {
-                    self.dev_tab = if fwd { (self.dev_tab + 1) % 3 } else { (self.dev_tab + 2) % 3 };
+                    let on = self.cfg().tools_on();
+                    let k = on.iter().position(|&i| i == self.dev_tab).unwrap_or(0);
+                    let n = on.len();
+                    self.dev_tab = on[if fwd { (k + 1) % n } else { (k + n - 1) % n }];
+                    self.dev_scroll = 0;
+                    self.dev_setup = false;
                     return;
                 }
                 _ => {}
@@ -1133,7 +1480,7 @@ impl App {
         }
         // Вкладки по кругу; «Спросить Claude» пропускаем — там поле забрало бы стрелки (для него Ctrl+Shift+C).
         let c = self.cfg();
-        let tabs: Vec<Mode> = ui::TABS.iter().filter(|t| c.tab_on(t.1)).map(|t| t.0).filter(|m| *m != Mode::Ask).collect();
+        let tabs: Vec<Mode> = ui::TABS.iter().filter(|t| c.tab_on(t.1)).map(|t| t.0).filter(|m| *m != Mode::Ask && *m != Mode::Term).collect();
         if tabs.is_empty() {
             return;
         }
@@ -1157,7 +1504,7 @@ impl App {
             }
         }
         // Стрелки — тоже, но не пока печатают: тогда они двигают курсор в поле.
-        let arrows = want && self.x > 0.5 && self.edit.is_none() && self.capture.is_none() && (self.mode != Mode::Ask || self.settings || self.setup.is_some()) && self.moving.is_none();
+        let arrows = want && self.x > 0.5 && self.edit.is_none() && self.capture.is_none() && (!self.typing() || self.settings || self.setup.is_some()) && self.moving.is_none();
         if arrows != self.arrows_on {
             unsafe {
                 for (k, vk) in ARROWS.iter().enumerate() {
@@ -1187,20 +1534,52 @@ impl App {
             let mut a = self.ask.st.lock().unwrap();
             return Some(f(&mut a.input));
         }
+        if self.mode == Mode::Term && self.focus {
+            let mut t = self.term.st.lock().unwrap();
+            return Some(f(&mut t.input));
+        }
         None
     }
 
     fn start_edit(&mut self, t: EditTarget) {
         if self.edit.as_ref().map(|(x, _)| *x) != Some(t) {
-            self.edit = Some((t, LineEdit::default()));
+            let mut e = LineEdit::default();
+            if t == EditTarget::NetFilter {
+                e.set(&self.net_filter);
+            }
+            if t == EditTarget::ClipCode {
+                e.set(&self.cfg().clip_code);
+            }
+            if t == EditTarget::ClipPeers {
+                e.set(&self.cfg().clip_peers.join(", "));
+            }
+            self.edit = Some((t, e));
         }
         self.set_focusable(true);
         self.fg_open = unsafe { GetForegroundWindow() }.0 as isize;
     }
 
     fn end_edit(&mut self) {
+        match self.edit.as_ref().map(|(t, e)| (*t, e.text())) {
+            Some((EditTarget::NetFilter, t)) => self.net_filter = t.trim().to_string(),
+            Some((EditTarget::ClipCode, t)) => {
+                let t = t.trim().to_string();
+                if !t.is_empty() && t != self.cfg().clip_code {
+                    self.edit(|c| c.clip_code = t.clone());
+                    self.edit = None;
+                    self.clip_net_apply();
+                }
+            }
+            Some((EditTarget::ClipPeers, t)) => {
+                let list: Vec<String> = t.split([',', ';', ' ']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).take(8).collect();
+                if list != self.cfg().clip_peers {
+                    self.edit(|c| c.clip_peers = list.clone());
+                }
+            }
+            _ => {}
+        }
         self.edit = None;
-        if self.mode != Mode::Ask && self.focus {
+        if !self.typing() && self.focus {
             self.set_focusable(false);
         }
     }
@@ -1229,7 +1608,21 @@ impl App {
                 }
                 None => self.notify(IslandView { icon: "\u{E7BA}".into(), color: 0xd29922, title: "Не похоже на адрес".into(), sub: "например: example.com или http://10.0.0.5:8080/health".into(), ..Default::default() }, 3.0, IslandAct::None),
             },
+            Some((EditTarget::NetFilter, _)) => {
+                self.dev_scroll = 0;
+                self.end_edit();
+            }
+            Some((EditTarget::ClipCode | EditTarget::ClipPeers, _)) => self.end_edit(),
             None if self.mode == Mode::Ask => self.send_ask(),
+            None if self.mode == Mode::Term => {
+                let line = {
+                    let mut s = self.term.st.lock().unwrap();
+                    let t = s.input.text();
+                    s.input.clear();
+                    t
+                };
+                self.term.run(line);
+            }
             None => {}
         }
     }
@@ -1252,6 +1645,14 @@ impl App {
 
     /// Символ с клавиатуры (WM_CHAR): буквы, Enter, Ctrl+A/C/X/V, Backspace.
     fn type_char(&mut self, ch: u16) {
+        if let Some(sel) = self.clip_pick.filter(|_| self.mode == Mode::Pocket && self.edit.is_none()) {
+            match ch {
+                0x0D => self.clip_paste(sel),
+                0x31..=0x39 => self.clip_paste((ch - 0x31) as usize),
+                _ => {}
+            }
+            return;
+        }
         match ch {
             0x0D => {
                 let multi = self.edit.is_none() && self.mode == Mode::Ask;
@@ -1264,9 +1665,12 @@ impl App {
             0x01 => {
                 self.with_field(|e| e.select_all());
             }
+            0x09 if self.edit.is_none() && self.mode == Mode::Term => self.term_complete(),
+            0x0C if self.edit.is_none() && self.mode == Mode::Term => self.term.clear(),
             0x03 => match self.with_field(|e| e.selected()).flatten() {
                 Some(t) => copy_text(self.hwnd, &t),
                 None if self.edit.is_none() && self.mode == Mode::Ask => self.copy_answer(),
+                None if self.edit.is_none() && self.mode == Mode::Term => self.term.stop(),
                 None => {}
             },
             0x18 => {
@@ -1301,6 +1705,39 @@ impl App {
     fn key(&mut self, vk: u16) -> bool {
         let (ctrl, shift) = (key_down(VK_CONTROL), key_down(VK_SHIFT));
         let vk = VIRTUAL_KEY(vk);
+        // Выбор в истории буфера.
+        if let Some(sel) = self.clip_pick.filter(|_| self.mode == Mode::Pocket && self.edit.is_none()) {
+            let n = self.clips.len();
+            match vk {
+                VK_UP => self.clip_pick = Some(sel.saturating_sub(1)),
+                VK_DOWN => self.clip_pick = Some((sel + 1).min(n.saturating_sub(1))),
+                VK_HOME => self.clip_pick = Some(0),
+                VK_END => self.clip_pick = Some(n.saturating_sub(1)),
+                VK_DELETE => {
+                    if sel < n {
+                        self.clips.remove(sel);
+                    }
+                    self.clip_pick = Some(sel.min(self.clips.len().saturating_sub(1)));
+                }
+                VK_ESCAPE => self.collapse(),
+                _ => return false,
+            }
+            return true;
+        }
+        // Терминал: ↑/↓ — прошлые команды, PgUp/PgDn — вывод.
+        if self.edit.is_none() && self.mode == Mode::Term {
+            match vk {
+                VK_UP | VK_DOWN => {
+                    self.term.history_step(vk == VK_UP);
+                    return true;
+                }
+                VK_PRIOR | VK_NEXT => {
+                    self.term_scroll(if vk == VK_PRIOR { 10 } else { -10 });
+                    return true;
+                }
+                _ => {}
+            }
+        }
         // В однострочном вопросе ↑/↓ листают разговор.
         if matches!(vk, VK_UP | VK_DOWN) && self.edit.is_none() && self.mode == Mode::Ask && !self.ask.st.lock().unwrap().input.chars.contains(&'\n') {
             self.scroll_ask(if vk == VK_UP { -40.0 } else { 40.0 });
@@ -1379,9 +1816,34 @@ impl App {
         if !self.perms.is_empty() {
             self.perms.retain(|p| p.4 > now);
         }
-        if self.mode == Mode::Dev && self.target > 0.5 && self.dev_tab == 0 && self.ports_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
-            self.ports = tools::ports();
-            self.ports_at = Some(now);
+        if self.mode == Mode::Dev && self.target > 0.5 {
+            // Счётчики на вкладках нужны всегда, пока «Инструменты» открыты; выключенный раздел не опрашиваем.
+            let on = self.cfg().tools_on();
+            let has = |k: &str| on.iter().any(|&i| conf::ALL_TOOLS[i] == k);
+            if has("ports") && self.ports_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+                self.ports = tools::ports();
+                self.ports_at = Some(now);
+            }
+            if has("conns") && self.conns_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+                self.conns = net::connections();
+                self.conns_at = Some(now);
+            }
+        }
+        // Адаптеры — раз в 10 с: нужны «Сети», плитке VPN и острову о включении VPN.
+        if self.adapters_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+            self.adapters = net::adapters();
+            self.adapters_at = Some(now);
+            self.vpn_check();
+        }
+        self.av_check();
+        // Если уведомление о буфере не пришло (бывает с RDP и виртуалками) — сверяем номер раз в секунду.
+        if self.clip_seq_at.elapsed() >= Duration::from_secs(1) {
+            self.clip_seq_at = now;
+            let seq = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+            if seq != self.clip_seq && self.clip_tries == 0 {
+                self.on_clipboard();
+                self.clip_seq = seq;
+            }
         }
 
         if let Some(t) = self.hover_since {
@@ -1393,7 +1855,7 @@ impl App {
         if let Some(t) = self.leave_at {
             if now - t >= Duration::from_millis(350) {
                 self.leave_at = None;
-                if !self.inside && self.peek_until.is_none() && self.mode != Mode::Ask && self.mode != Mode::Drop {
+                if !self.inside && self.peek_until.is_none() && !self.typing() && self.mode != Mode::Drop {
                     self.collapse();
                 }
             }
@@ -1422,6 +1884,7 @@ impl App {
         }
         if self.x == 0.0 && self.target == 0.0 {
             self.mode = Mode::Ci;
+            self.first_tab();
             self.pocket = None;
             self.pocket_until = None;
         }
@@ -1459,11 +1922,25 @@ impl App {
             self.ask_scroll = tgt;
         }
         self.sys.want_gpu.store(self.target > 0.5 && self.mode == Mode::Sys, Ordering::Relaxed);
+        self.sys.want_claude.store(self.cfg().claude, Ordering::Relaxed);
+        {
+            let c = self.cfg();
+            let mut want = 0;
+            for (k, bit) in [("disk", sys::WANT_DISKS), ("cores", sys::WANT_CORES), ("procs", sys::WANT_PROCS)] {
+                if c.sys_on(k) {
+                    want |= bit;
+                }
+            }
+            if c.av_alerts || c.sys_on("av") {
+                want |= sys::WANT_AV;
+            }
+            self.sys.want.store(want, Ordering::Relaxed);
+        }
 
         if self.focus && self.target > 0.5 && !self.pinned {
             let fg = unsafe { GetForegroundWindow() }.0 as isize;
             if fg != self.hwnd.0 as isize && fg != self.fg_open {
-                if self.mode == Mode::Ask {
+                if self.typing() {
                     self.collapse();
                 } else {
                     self.end_edit();
@@ -1622,7 +2099,13 @@ impl App {
             Act::Quit => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
-            Act::Info(_) | Act::Seek(_) => {}
+            Act::Info(_) | Act::Seek(_) | Act::Vol(_) => {}
+            Act::Repeat => {
+                let _ = self.media_tx.send(media::Cmd::Repeat);
+            }
+            Act::Shuffle => {
+                let _ = self.media_tx.send(media::Cmd::Shuffle);
+            }
             Act::Ear(mode) if !ui::mode_on(&self.cfg(), mode) => {
                 self.target = 1.0;
                 self.first_tab();
@@ -1631,7 +2114,7 @@ impl App {
                 if self.target > 0.5 && self.mode == mode && !self.settings {
                     self.target = 0.0;
                 } else {
-                    if self.mode == Mode::Ask {
+                    if self.typing() {
                         self.set_focusable(false);
                     }
                     self.mode = mode;
@@ -1655,6 +2138,17 @@ impl App {
                 c.left = LEFTS[i].0.to_string();
             }),
             Act::Ask | Act::AskFocus => self.open_ask(),
+            Act::TermFocus => self.open_term(),
+            Act::TermStop => self.term.stop(),
+            Act::TermClear => self.term.clear(),
+            Act::TermPick(i) => {
+                if let Some((s, _)) = self.term_sugg.2.get(i).cloned() {
+                    let mut st = self.term.st.lock().unwrap();
+                    st.input.set(&s);
+                    st.hist_pos = None;
+                }
+                self.open_term();
+            }
             Act::AskSend => self.send_ask(),
             Act::AskStop => self.ask.stop(),
             Act::AskReset => self.ask.reset(),
@@ -1892,6 +2386,7 @@ impl App {
             Act::Setup(n) => self.setup = Some(n.min(2)),
             Act::SetupPick(p) => {
                 self.edit(|c| {
+                    c.claude = p == 0;
                     if p == 0 {
                         c.tabs = conf::ALL_TABS.iter().map(|s| s.to_string()).collect();
                     } else {
@@ -1913,9 +2408,79 @@ impl App {
             }
             Act::SetupLang(en) => self.edit(|c| c.lang = if en { "en".into() } else { "ru".into() }),
             Act::DevTab(i) => {
-                self.dev_tab = i;
+                if let Some(&k) = self.cfg().tools_on().get(i) {
+                    self.dev_tab = k;
+                }
+                self.dev_setup = false;
+                self.dev_scroll = 0;
                 self.ports_at = None;
+                self.conns_at = None;
             }
+            Act::DevSetup => self.dev_setup = !self.dev_setup,
+            Act::SysSetup => {
+                self.sys_setup = !self.sys_setup;
+                self.sys_scroll = 0;
+            }
+            Act::SysTile(i) => {
+                let k = conf::ALL_SYS[i].to_string();
+                self.edit(|c| {
+                    if let Some(p) = c.sys_tiles.iter().position(|t| *t == k) {
+                        c.sys_tiles.remove(p);
+                    } else {
+                        c.sys_tiles.push(k.clone());
+                        c.sys_tiles.sort_by_key(|t| conf::ALL_SYS.iter().position(|a| a == t));
+                    }
+                });
+            }
+            Act::AvAlerts => self.edit(|c| c.av_alerts = !c.av_alerts),
+            Act::VpnAlerts => self.edit(|c| c.vpn_alerts = !c.vpn_alerts),
+            Act::Defender => open_url(DEFENDER_URL),
+            Act::ClaudeToggle => {
+                self.edit(|c| c.claude = !c.claude);
+                self.register_keys();
+                if !self.cfg().claude {
+                    self.sessions.clear();
+                    self.perms.clear();
+                }
+                if !ui::mode_on(&self.cfg(), self.mode) {
+                    self.first_tab();
+                }
+            }
+            Act::ToolToggle(i) => self.edit(|c| {
+                let k = conf::ALL_TOOLS[i].to_string();
+                if c.tools.contains(&k) {
+                    if c.tools.len() > 1 {
+                        c.tools.retain(|t| *t != k);
+                    }
+                } else {
+                    c.tools.push(k);
+                    c.tools.sort_by_key(|t| conf::ALL_TOOLS.iter().position(|x| x == t));
+                }
+            }),
+            Act::Routine => {
+                self.edit(|c| c.show_routine = !c.show_routine);
+                self.dev_scroll = 0;
+            }
+            Act::FilterClear => {
+                self.net_filter.clear();
+                self.dev_scroll = 0;
+                if matches!(self.edit, Some((EditTarget::NetFilter, _))) {
+                    self.end_edit();
+                    self.net_filter.clear();
+                }
+            }
+            Act::Copy(t) => {
+                copy_text(self.hwnd, &t);
+                self.notify(IslandView { icon: "\u{E8C8}".into(), color: 0x3fb950, title: "Скопировано".into(), sub: t, ..Default::default() }, 1.6, IslandAct::None);
+            }
+            Act::PortLan(port) => {
+                if let Some(ip) = net::lan_ip(&self.adapters) {
+                    let url = format!("http://{ip}:{port}/");
+                    copy_text(self.hwnd, &url);
+                    self.notify(IslandView { icon: "\u{E8EA}".into(), color: 0x3fb950, title: "Ссылка скопирована".into(), sub: format!("{url} · откройте на телефоне в той же Wi-Fi"), ..Default::default() }, 3.0, IslandAct::None);
+                }
+            }
+            Act::PublicIp => self.public_ip_fetch(),
             Act::PortOpen(p) => open_url(&format!("http://localhost:{p}/")),
             Act::PortStop(i) => {
                 if let Some(p) = self.ports.get(i).cloned() {
@@ -1941,10 +2506,11 @@ impl App {
                 }
             }
             Act::MicToggle => self.tool_key(true),
+            Act::ClipCopy(i) if self.clip_pick.is_some() => self.clip_paste(i),
             Act::ClipCopy(i) => {
-                if let Some((text, _)) = self.clips.get(i).cloned() {
-                    copy_text(self.hwnd, &text);
-                    self.notify(IslandView { icon: "\u{E8C8}".into(), color: 0x3fb950, title: "Скопировано".into(), sub: text.split_whitespace().collect::<Vec<_>>().join(" "), ..Default::default() }, 1.6, IslandAct::None);
+                if let Some(c) = self.clips.get(i).cloned() {
+                    clip::write(self.hwnd, &c.data);
+                    self.notify(IslandView { icon: "\u{E8C8}".into(), color: 0x3fb950, title: "Скопировано".into(), sub: c.line(), ..Default::default() }, 1.6, IslandAct::None);
                 }
             }
             Act::ClipDelete(i) => {
@@ -1953,6 +2519,23 @@ impl App {
                 }
             }
             Act::ClipClear => self.clips.clear(),
+            Act::ClipSetup => {
+                self.clip_setup = !self.clip_setup;
+                self.end_edit();
+            }
+            Act::ClipSync => {
+                if self.cfg().clip_code.trim().is_empty() {
+                    let code = clipsync::new_code();
+                    self.edit(|c| c.clip_code = code.clone());
+                }
+                self.edit(|c| c.clip_sync = !c.clip_sync);
+                self.clip_net_apply();
+            }
+            Act::ClipNewCode => {
+                let code = clipsync::new_code();
+                self.edit(|c| c.clip_code = code.clone());
+                self.clip_net_apply();
+            }
             Act::SetupDone => {
                 self.edit(|c| c.setup_done = true);
                 self.setup = None;
@@ -1961,7 +2544,10 @@ impl App {
                 self.switch(self.mode);
             }
             Act::RightMode => self.edit(|c| {
-                let i = RIGHTS.iter().position(|(k, _)| *k == c.right).map(|i| (i + 1) % RIGHTS.len()).unwrap_or(0);
+                let mut i = RIGHTS.iter().position(|(k, _)| *k == c.right_ear()).map(|i| (i + 1) % RIGHTS.len()).unwrap_or(0);
+                if !c.claude && RIGHTS[i].0 == "claude" {
+                    i = (i + 1) % RIGHTS.len();
+                }
                 c.right = RIGHTS[i].0.to_string();
             }),
         }
@@ -1972,6 +2558,51 @@ impl App {
     /// Один жест — одна страница. `d` > 0 — назад, < 0 — вперёд.
     /// Инерция тачпада шлёт рывки ещё с полсекунды: пока они идут без паузы, листание стоит.
     fn wheel(&mut self, d: i32) {
+        // «Инструменты»: колесо и тачпад прокручивают список, по строке за каждые 40 единиц.
+        if self.target > 0.5 && !self.settings && self.mode == Mode::Dev && d != 0 {
+            self.dev_wheel += d;
+            let rows = self.dev_wheel / 40;
+            if rows != 0 {
+                self.dev_wheel -= rows * 40;
+                let max = self.ports.len().max(self.conns.len()).max(self.adapters.len());
+                self.dev_scroll = (self.dev_scroll as i64 - rows as i64).clamp(0, max as i64) as usize;
+                self.render();
+            }
+            return;
+        }
+        // «Терминал»: колесо листает вывод по 3 строки.
+        if self.target > 0.5 && !self.settings && self.mode == Mode::Term && d != 0 {
+            self.term_scroll(3 * d.signum() as i64);
+            self.render();
+            return;
+        }
+        // «Музыка»: колесо — громкость программы, по 5%.
+        if self.target > 0.5 && !self.settings && self.mode == Mode::Media && d != 0 {
+            let cur = self.media.lock().unwrap().vol;
+            if let Some(v) = cur {
+                let nv = (v + 0.05 * d.signum() as f32).clamp(0.0, 1.0);
+                let nv = (nv * 20.0).round() / 20.0;
+                self.media.lock().unwrap().vol = Some(nv);
+                let _ = self.media_tx.send(media::Cmd::Volume(nv));
+                self.render();
+            }
+            return;
+        }
+        // «Система»: плиток больше, чем влезает, — колесо листает по ряду.
+        if self.target > 0.5 && !self.settings && self.mode == Mode::Sys && d != 0 {
+            self.sys_wheel += d;
+            let rows = self.sys_wheel / 60;
+            if rows != 0 {
+                self.sys_wheel -= rows * 60;
+                let c = self.cfg();
+                let cols = if c.sys_on("claude") { 2 } else { 3 };
+                let n = conf::ALL_SYS.iter().filter(|k| **k != "claude" && c.sys_on(k)).count() + usize::from(c.sys_on("procs"));
+                let max = n.div_ceil(cols).saturating_sub(3);
+                self.sys_scroll = (self.sys_scroll as i64 - rows as i64).clamp(0, max as i64) as usize;
+                self.render();
+            }
+            return;
+        }
         if self.target < 0.5 || self.settings || self.mode != Mode::Ci || d == 0 {
             return;
         }
@@ -2007,6 +2638,10 @@ impl App {
         if mode == Mode::Ask {
             return self.open_ask();
         }
+        if mode == Mode::Term {
+            return self.open_term();
+        }
+        self.clip_pick = None;
         self.edit = None;
         if self.focus {
             self.set_focusable(false);
@@ -2046,7 +2681,7 @@ impl App {
                 };
                 self.drop_text = text.is_some();
                 self.tg_ok = tg::available();
-                if self.mode == Mode::Ask {
+                if self.typing() {
                     self.set_focusable(false);
                 }
                 let names = match &text {
@@ -2324,7 +2959,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let app = &mut *ptr;
     match msg {
         WM_TIMER => {
+            if wp.0 == TIMER_CLIP {
+                let _ = KillTimer(Some(hwnd), TIMER_CLIP);
+                app.on_clipboard();
+                return LRESULT(0);
+            }
             app.tick();
+            LRESULT(0)
+        }
+        term::WM_APP_TERM => {
+            if app.mode == Mode::Term && app.target > 0.5 {
+                app.render();
+            }
+            LRESULT(0)
+        }
+        clipsync::WM_APP_CLIPSYNC => {
+            app.on_clip_net();
+            app.render();
             LRESULT(0)
         }
         WM_APP_FRAME => {
@@ -2352,7 +3003,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_DATA => {
             let ev = wp.0;
-            if ev != 0 && app.cfg().peek && !app.hidden && !app.inside && app.target < 0.5 && app.mode != Mode::Ask {
+            if ev != 0 && app.cfg().peek && app.cfg().github() && !app.hidden && !app.inside && app.target < 0.5 && app.mode != Mode::Ask {
                 app.page = if ev & (EV_RUN_DONE | EV_RUN_START) != 0 { ui::BUILD_PAGE } else { 1 };
                 app.settings = false;
                 app.mode = Mode::Ci;
@@ -2368,6 +3019,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_SHOW => {
             app.settings = false;
             app.mode = Mode::Ci;
+            app.first_tab();
             app.target = 1.0;
             app.peek_until = Some(Instant::now() + Duration::from_secs(6));
             app.render();
@@ -2418,6 +3070,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 return LRESULT(0);
             }
+            if let (Some((bar, _)), Some((mx, _))) = (app.vol_drag, app.mouse) {
+                let f = ((mx - bar.x) / bar.w).clamp(0.0, 1.0);
+                app.vol_drag = Some((bar, f));
+                let _ = app.media_tx.send(media::Cmd::Volume(f));
+                app.render();
+                return LRESULT(0);
+            }
             if let (Some(bar), Some((mx, _))) = (app.drag, app.mouse) {
                 app.seek = Some(((mx - bar.x) / bar.w).clamp(0.0, 1.0));
                 app.render();
@@ -2461,12 +3120,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             match app.hit_at(p).map(|h| h.act.clone()) {
+                Some(Act::Vol(bar)) => {
+                    let f = p.map(|(mx, _)| ((mx - bar.x) / bar.w).clamp(0.0, 1.0)).unwrap_or(0.0);
+                    app.vol_drag = Some((bar, f));
+                    let _ = app.media_tx.send(media::Cmd::Volume(f));
+                    SetCapture(hwnd);
+                }
                 Some(Act::Seek(bar)) => {
                     app.drag = Some(bar);
                     app.seek = p.map(|(mx, _)| ((mx - bar.x) / bar.w).clamp(0.0, 1.0));
                     SetCapture(hwnd);
                 }
                 Some(Act::Expand) => app.press = Some((pt.x, pt.y)),
+                Some(Act::TermFocus) => {
+                    if !app.focus || app.mode != Mode::Term {
+                        app.open_term();
+                    }
+                    app.render();
+                    if app.field_click(p.unwrap_or_default(), double) {
+                        app.selecting = !double;
+                        SetCapture(hwnd);
+                    }
+                }
                 Some(Act::AskFocus) => {
                     if !app.focus || app.mode != Mode::Ask {
                         app.open_ask();
@@ -2511,6 +3186,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if app.press.take().is_some() {
                 return LRESULT(0);
             }
+            if let Some((_, f)) = app.vol_drag.take() {
+                let _ = ReleaseCapture();
+                app.media.lock().unwrap().vol = Some(f);
+                app.render();
+                app.schedule();
+                return LRESULT(0);
+            }
             if app.drag.take().is_some() {
                 let _ = ReleaseCapture();
                 if let Some(f) = app.seek.take() {
@@ -2524,7 +3206,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let s = app.scale;
             let p = Some((lo(lp) as f32 / s, hi(lp) as f32 / s));
             match app.hit_at(p).map(|h| h.act.clone()) {
-                Some(Act::AskFocus | Act::Edit(_)) | None => {}
+                Some(Act::AskFocus | Act::TermFocus | Act::Edit(_)) | None => {}
                 Some(a) => app.act(a),
             }
             LRESULT(0)
@@ -2551,6 +3233,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.arrow((wp.0 as i32 - HOTKEY_ARROW) as usize);
             } else if wp.0 as i32 == HOTKEY_MIC || wp.0 as i32 == HOTKEY_PICK {
                 app.tool_key(wp.0 as i32 == HOTKEY_MIC);
+            } else if wp.0 as i32 == HOTKEY_CLIP {
+                if app.clip_pick.is_some() && app.target > 0.5 {
+                    app.collapse();
+                } else {
+                    app.open_clips();
+                }
+            } else if wp.0 as i32 == HOTKEY_TERM {
+                if app.mode == Mode::Term && app.target > 0.5 && app.focus {
+                    app.collapse();
+                } else {
+                    app.open_term();
+                }
             } else if wp.0 as i32 == HOTKEY_TODO {
                 if app.mode == Mode::Pocket && app.pocket_tab == 1 && app.target > 0.5 && app.focus {
                     app.collapse();
@@ -2590,7 +3284,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ACTIVATE => {
             // Клик мимо панели вопросов — прячемся (разговор не теряется); мимо поля в панели — поле закрывается.
             if (wp.0 & 0xffff) == 0 && app.target > 0.5 {
-                if app.mode == Mode::Ask {
+                if app.typing() {
                     app.collapse();
                 } else if app.edit.is_some() {
                     app.end_edit();
@@ -2621,7 +3315,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(1)
         }
-        WM_MOUSEACTIVATE => LRESULT(if app.mode == Mode::Ask || app.focus { MA_ACTIVATE } else { MA_NOACTIVATE } as isize),
+        WM_MOUSEACTIVATE => LRESULT(if app.typing() || app.focus { MA_ACTIVATE } else { MA_NOACTIVATE } as isize),
         WM_APP_ICONS => {
             let got = std::mem::take(&mut *app.icons_rx.lock().unwrap());
             for (k, png) in got {
@@ -2638,6 +3332,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.render();
                 }
                 app.schedule();
+                return LRESULT(1);
+            }
+            if !app.cfg().claude {
                 return LRESULT(1);
             }
             let ann = hooks::apply(&mut app.sessions, &payload, util::now());
@@ -2976,9 +3673,34 @@ fn main() {
             ports: Vec::new(),
             ports_at: None,
             port_confirm: None,
+            conns: Vec::new(),
+            conns_at: None,
+            adapters: Vec::new(),
+            adapters_at: None,
+            public_ip: None,
+            vpn_state: None,
+            av_seen: None,
+            sys_setup: false,
+            vol_drag: None,
+            sys_scroll: 0,
+            sys_wheel: 0,
+            net_filter: String::new(),
+            dev_scroll: 0,
+            dev_wheel: 0,
+            dev_setup: false,
             colors: Vec::new(),
             mic_muted: tools::mic_muted(),
             clips: Vec::new(),
+            clip_pick: None,
+            clip_seq: 0,
+            clip_seq_at: Instant::now(),
+            term: term::Term::new(hwnd.0 as isize),
+            term_sugg: (String::from("\u{0}"), None, Vec::new()),
+            clip_tries: 0,
+            clip_echo: None,
+            clip_net: None,
+            clip_setup: false,
+            clip_status: Arc::new(Mutex::new(None)),
             bg: bg_shared,
             updating: false,
             perms: Vec::new(),
@@ -2988,6 +3710,7 @@ fn main() {
         osd::register_power(hwnd.0 as isize);
         tools::keep_awake(app.cfg().keep_awake);
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
+        app.clip_net_apply();
         // Прошлая сессия: если есть что открыть — предложим «островом».
         {
             let n = app.recorder.pending().len();

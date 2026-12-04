@@ -71,6 +71,8 @@ pub enum Font {
     BoldC,
     /// Название трека.
     Head,
+    /// Вывод терминала (не переводится).
+    Mono,
 }
 
 fn v2(x: f32, y: f32) -> Vector2 {
@@ -201,6 +203,7 @@ impl Gfx {
             let fam = if has_family(&dw, "Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
             let icons = if has_family(&dw, "Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
             let (l, r, c) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_ALIGNMENT_CENTER);
+            let mono = if has_family(&dw, "Cascadia Mono") { "Cascadia Mono" } else { "Consolas" }.to_string();
             let fonts = vec![
                 text_format(&dw, fam, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l)?, // Title
                 text_format(&dw, fam, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, l)?, // Bold
@@ -217,8 +220,8 @@ impl Gfx {
                 text_format(&dw, icons, 20.0, DWRITE_FONT_WEIGHT_REGULAR, c)?, // IconXL
                 text_format(&dw, fam, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, c)?, // BoldC
                 text_format(&dw, fam, 17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l)?, // Head
+                text_format(&dw, &mono, 11.5, DWRITE_FONT_WEIGHT_REGULAR, l)?, // Mono
             ];
-            let mono = if has_family(&dw, "Cascadia Mono") { "Cascadia Mono" } else { "Consolas" }.to_string();
             let md_fmt = vec![
                 wrap_format(&dw, fam, 13.0)?,
                 wrap_weight(&dw, fam, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
@@ -887,7 +890,7 @@ impl Gfx {
             return;
         }
         self.color(c);
-        let s = crate::i18n::tr(s);
+        let s = if matches!(f, Font::Mono) { std::borrow::Cow::Borrowed(s) } else { crate::i18n::tr(s) };
         unsafe { self.rt.DrawText(&wide(&s), self.font(f), &r.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) }
     }
 
@@ -905,6 +908,19 @@ impl Gfx {
             self.rt.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.rt.DrawTextLayout(v2(r.x, r.y), &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             self.rt.PopAxisAlignedClip();
+        }
+    }
+
+    /// Ширина текста поля ввода в одну строку (куда дописать серую подсказку).
+    pub fn field_width(&self, text: &str) -> f32 {
+        let Some(l) = self.field_layout(text, 10_000.0) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            if l.GetMetrics(&mut m).is_ok() {
+                m.widthIncludingTrailingWhitespace
+            } else {
+                0.0
+            }
         }
     }
 

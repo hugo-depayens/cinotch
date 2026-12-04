@@ -10,12 +10,15 @@ use crate::util::*;
 
 mod dev;
 mod settings;
+mod hwview;
+mod termview;
+pub use termview::TermView;
 pub use settings::{DOCKS, SECTIONS};
 
 pub const CW: f32 = 300.0;
 pub const CH: f32 = 30.0;
 pub const EW: f32 = 640.0;
-pub const EH: f32 = 256.0;
+pub const EH: f32 = 296.0;
 /// Полоса вкладок слева в раскрытой панели.
 pub const RAIL: f32 = 46.0;
 /// «Живой остров»: свёрнутая чёлка вытягивается до этого размера.
@@ -55,10 +58,12 @@ pub enum Mode {
     Pocket,
     /// «Инструменты»: порты, пипетка, свои плитки.
     Dev,
+    /// Терминал: команды с подсказками.
+    Term,
 }
 
 /// Вкладки слева: режим, значок, подпись.
-pub const TABS: [(Mode, &str, &str, &str); 8] = [
+pub const TABS: [(Mode, &str, &str, &str); 9] = [
     (Mode::Ci, "ci", "\u{E943}", "CI/CD"),
     (Mode::Claude, "claude", "\u{E99A}", "Сессии Claude"),
     (Mode::Ask, "ask", "\u{E8F2}", "Спросить Claude"),
@@ -67,6 +72,7 @@ pub const TABS: [(Mode, &str, &str, &str); 8] = [
     (Mode::Sys, "sys", "\u{E7F4}", "Система"),
     (Mode::Media, "media", "\u{E8D6}", "Музыка"),
     (Mode::Dev, "dev", "\u{E74C}", "Инструменты"),
+    (Mode::Term, "term", "\u{E756}", "Терминал"),
 ];
 
 /// Ключ вкладки режима (для настройки «какие вкладки показывать»).
@@ -84,6 +90,9 @@ pub fn mode_on(c: &Config, m: Mode) -> bool {
 pub enum EditTarget {
     Task,
     Health,
+    NetFilter,
+    ClipCode,
+    ClipPeers,
 }
 
 /// Содержимое «острова».
@@ -166,10 +175,40 @@ pub struct Extra {
     pub dev_tab: usize,
     pub ports: Vec<crate::tools::Port>,
     pub port_confirm: Option<u16>,
+    /// Соединения программ, адаптеры, адрес в локальной сети, внешний адрес («…» — узнаём).
+    pub conns: Vec<crate::net::Conn>,
+    pub adapters: Vec<crate::net::Adapter>,
+    pub lan_ip: Option<String>,
+    pub public_ip: Option<String>,
+    /// Фильтр портов и соединений, прокрутка списка, открыт выбор разделов.
+    pub net_filter: String,
+    pub dev_scroll: usize,
+    pub dev_setup: bool,
+    /// «Система»: открыт выбор плиток, прокрутка, VPN и прокси, сколько секунд работает Windows.
+    pub sys_setup: bool,
+    pub sys_scroll: usize,
+    pub vpn: Option<String>,
+    pub proxy: Option<String>,
+    pub uptime: u64,
+    /// Кнопка «Спросить Claude» в подвале «Системы».
+    pub ask_on: bool,
+    /// Громкость программы, пока тянут полосу.
+    pub vol_drag: Option<f32>,
+    /// Терминал (заполнен, только когда вкладка открыта).
+    pub term: TermView,
     pub colors: Vec<String>,
     pub mic_muted: Option<bool>,
     /// История буфера: текст и когда скопирован; вкладка показана, если история включена.
-    pub clips: Vec<(String, i64)>,
+    pub clips: Vec<crate::clip::Clip>,
+    /// Выбор стрелками (открыли сочетанием клавиш): какая строка подсвечена.
+    pub clip_sel: Option<usize>,
+    /// Общий буфер: открыта настройка, включён, код, свои компьютеры, состояние для подвала.
+    pub clip_setup: bool,
+    pub clip_sync: bool,
+    pub clip_code: String,
+    pub clip_peers: Vec<String>,
+    pub clip_status: Option<String>,
+    pub host: String,
     pub clip_on: bool,
     /// Свои плитки (вывод команд), ближайшая встреча, идёт обновление, уведомления программ включены.
     pub tiles: Vec<crate::bg::Tile>,
@@ -201,7 +240,7 @@ pub const PULL: f32 = 110.0;
 
 pub fn panel_h(mode: Mode) -> f32 {
     match mode {
-        Mode::Ask => AH,
+        Mode::Ask | Mode::Term => AH,
         Mode::Drop => DH,
         _ => EH,
     }
@@ -268,6 +307,11 @@ pub enum Act {
     /// Открыть «Спросить Claude».
     Ask,
     AskFocus,
+    /// Терминал: поле ввода, подсказка, стоп, очистить.
+    TermFocus,
+    TermPick(usize),
+    TermStop,
+    TermClear,
     AskSend,
     AskStop,
     AskReset,
@@ -324,11 +368,34 @@ pub enum Act {
     DevTab(usize),
     PortOpen(u16),
     PortStop(usize),
+    /// Скопировать адрес порта для телефона: http://<адрес в сети>:порт.
+    PortLan(u16),
+    DevSetup,
+    /// «Система»: выбор плиток, плитка вкл/выкл, острова антивируса и VPN, журнал защиты.
+    SysSetup,
+    /// Музыка: повтор, перемешивание, громкость программы (полоса — тянуть).
+    Repeat,
+    Shuffle,
+    Vol(Rect),
+    SysTile(usize),
+    AvAlerts,
+    VpnAlerts,
+    Defender,
+    ClaudeToggle,
+    ToolToggle(usize),
+    Routine,
+    FilterClear,
+    Copy(String),
+    PublicIp,
     ColorCopy(usize),
     MicToggle,
     ClipCopy(usize),
     ClipDelete(usize),
     ClipClear,
+    /// Общий буфер: настройка, вкл/выкл, новый код.
+    ClipSetup,
+    ClipSync,
+    ClipNewCode,
     TileRun(usize),
     Notes,
     /// Ответ на запрос разрешения: номер, разрешить.
@@ -389,7 +456,7 @@ pub fn ear(x: f32) -> f32 {
 }
 
 pub fn has_sides(c: &Config) -> bool {
-    c.left != "off" || c.right != "off"
+    c.left != "off" || c.right_ear() != "off"
 }
 
 /// Сбоку экрана свёрнутая чёлка — вертикальная «таблетка».
@@ -527,7 +594,7 @@ pub fn draw(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
         if base > 0.0 {
             let sides = [
                 (c.left == "media" && m.present, ox0 - GAP - EAR_LW, EAR_LW, (ox0 - GAP, ox0)),
-                (c.right != "off", ox0 + w + GAP, EAR_RW, (ox0 + w, ox0 + w + GAP)),
+                (c.right_ear() != "off", ox0 + w + GAP, EAR_RW, (ox0 + w, ox0 + w + GAP)),
             ];
             for (k, (on, xb, ew, (sa, sb))) in sides.into_iter().enumerate() {
                 if !on {
@@ -750,12 +817,12 @@ fn ears(g: &mut Gfx, v: &View, c: &Config, m: &Media, t: &Telemetry, ox: f32, w:
         hits.push(Hit { r, act: Act::Ear(Mode::Media) });
     }
 
-    if c.right != "off" {
+    if c.right_ear() != "off" {
         let xb = ox + w + GAP;
         let r = shell(g, xb, EAR_RW, open && v.mode == Mode::Sys, 1);
         let (cx, cy) = (xb + EAR_RW / 2.0, EAR_H / 2.0);
         let txt = Rect::new(cx - 12.0, cy - 9.0, 24.0, 18.0);
-        match c.right.as_str() {
+        match c.right_ear() {
             "cpu" => {
                 let tv = t.cpu_temp;
                 ring(g, cx, cy, 10.0, 2.4, tv.map(|x| x / 100.0), tv.map(temp_color).unwrap_or(rgb(GRAY, 1.0)));
@@ -825,7 +892,9 @@ fn collapsed(g: &mut Gfx, v: &View, s: &Snapshot, ox: f32, w: f32, h: f32) {
         let ax = ox + w - 15.0 - ar;
         g.avatar(&cm.avatar, s.avatars.get(&cm.avatar), ax, cy, ar, &cm.author);
         let left = ox + w * 0.62;
-        g.text(&ago(v.now - cm.date), Font::SmallR, Rect::new(left, 0.0, ax - ar - 6.0 - left, h), rgb(GRAY, 1.0));
+        // Время последнего события: коммит мог быть сделан раньше, чем его запушили и собрали.
+        let last = headline(&s.runs).map(|r| r.updated.max(r.created)).unwrap_or(0).max(cm.date);
+        g.text(&ago(v.now - last), Font::SmallR, Rect::new(left, 0.0, ax - ar - 6.0 - left, h), rgb(GRAY, 1.0));
     }
 }
 
@@ -889,15 +958,18 @@ fn expanded(g: &mut Gfx, v: &View, s: &Snapshot, c: &Config, m: &Media, t: &Tele
             _ => {}
         }
     }
+    if !v.settings && v.mode == Mode::Term {
+        return termview::term_view(g, v, ox, w, h, hits);
+    }
     if !v.settings && v.mode == Mode::Ask {
         return ask_view(g, v, c, a, ox, w, h, hits);
     }
     if !v.settings && v.mode == Mode::Media {
-        media_view(g, v, m, ox, w, h, hits);
-        return footer(g, v, s, ox, w, h, None, hits);
+        let info = media_view(g, v, m, ox, w, h, hits);
+        return footer(g, v, s, ox, w, h, info, hits);
     }
     if !v.settings && v.mode == Mode::Sys {
-        let info = sys_view(g, v, t, ox, w, h);
+        let info = hwview::sys_view(g, v, c, t, ox, w, h, hits);
         return footer(g, v, s, ox, w, h, info, hits);
     }
     let top = 12.0;
@@ -1648,12 +1720,13 @@ fn eq_bars(g: &Gfx, x: f32, base: f32, hmax: f32, playing: bool, t: f32, c: Col)
 }
 
 /// «Что играет»: большая обложка с тенью, размытый фон из неё же, название, перемотка и кнопки.
-fn media_view(g: &mut Gfx, v: &View, m: &Media, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>) {
+fn media_view(g: &mut Gfx, v: &View, m: &Media, ox: f32, w: f32, h: f32, hits: &mut Vec<Hit>) -> Option<String> {
     if !m.present {
         empty(g, Rect::new(ox, 30.0, w, h - 80.0), "Сейчас ничего не играет");
         g.text("Включите музыку или видео — здесь появятся название, кнопки и перемотка", Font::SmallC, Rect::new(ox, 60.0, w, h - 80.0), rgb(DIM, 1.0));
-        return;
+        return None;
     }
+    let mut info: Option<String> = None;
     let key = format!("media:{}", m.art_rev);
     let art = Rect::new(ox + P, 18.0, 140.0, 140.0);
     // Мягкая тень под обложкой.
@@ -1728,140 +1801,53 @@ fn media_view(g: &mut Gfx, v: &View, m: &Media, ox: f32, w: f32, h: f32, hits: &
             hits.push(Hit { r: rect, act });
         }
     }
-}
 
-/// «Система»: лимиты Claude Code кольцами и плитки железа. Возвращает строку для подвала.
-fn sys_view(g: &Gfx, v: &View, t: &Telemetry, ox: f32, w: f32, h: f32) -> Option<String> {
-    let top = 12.0;
-    g.text("Система", Font::Title, Rect::new(ox + P, top, 90.0, 28.0), rgb(WHITE, 1.0));
-    let gname = t.gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default();
-    let sub = [t.cpu_name.clone(), gname].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-    g.text(&sub, Font::Small, Rect::new(ox + P + 76.0, top + 1.0, w - 2.0 * P - 76.0, 28.0), rgb(DIM, 1.0));
-
-    // Слева — Claude Code: 5 часов и неделя.
-    let bx = ox + P;
-    g.text("Claude Code", Font::Small, Rect::new(bx, 46.0, 200.0, 16.0), rgb(GRAY, 1.0));
-    let c = t.claude.as_ref();
-    // На некоторых тарифах 5-часового лимита нет — тогда одно кольцо по центру.
-    let mut wins: Vec<(&str, Option<crate::sys::Window>)> = Vec::new();
-    if let Some(f) = c.and_then(|c| c.five) {
-        wins.push(("5 часов", Some(f)));
-    }
-    if c.and_then(|c| c.week).is_some() || wins.is_empty() {
-        wins.push(("неделя", c.and_then(|c| c.week)));
-    }
-    let single = wins.len() == 1;
-    for (k, (label, win)) in wins.into_iter().enumerate() {
-        let cx = if single { bx + 92.0 } else { bx + 42.0 + k as f32 * 100.0 };
-        let cy = 102.0;
-        let pct = Claude::pct(win, v.now);
-        ring(g, cx, cy, 30.0, 6.0, pct.map(|p| p / 100.0), pct.map(level_color).unwrap_or(rgb(GRAY, 1.0)));
-        g.text(&pct.map(|p| format!("{}%", p.round())).unwrap_or("—".into()), Font::BoldC, Rect::new(cx - 30.0, cy - 10.0, 60.0, 20.0), rgb(WHITE, 1.0));
-        g.text(label, Font::SmallC, Rect::new(cx - 46.0, cy + 36.0, 92.0, 15.0), rgb(WHITE, 0.85));
-        let reset = match win {
-            Some(wn) if wn.resets_at > v.now => format!("до {}", clock(wn.resets_at, v.now, v.tz)),
-            Some(_) => "окно обновилось".into(),
-            None => String::new(),
-        };
-        g.text(&reset, Font::SmallC, Rect::new(cx - 50.0, cy + 51.0, 100.0, 15.0), rgb(DIM, 1.0));
-    }
-
-    // Справа — плитки: процессор, видеокарта, память, видеопамять.
-    let gx = bx + 228.0;
-    let gw = ox + w - P - gx;
-    let (tw, th) = ((gw - 10.0) / 2.0, 52.0);
-    let gb = 1024.0 * 1024.0 * 1024.0;
-    let gpu = t.gpu.as_ref();
-    let net_hist: std::collections::VecDeque<f32> = v.ex.net_hist.iter().copied().collect();
-    let tiles: [(&str, String, Col, String, Option<&std::collections::VecDeque<f32>>, Option<f32>); 6] = [
-        (
-            "Процессор",
-            t.cpu_temp.map(|x| format!("{}°", x.round())).unwrap_or("—".into()),
-            t.cpu_temp.map(temp_color).unwrap_or(rgb(WHITE, 1.0)),
-            format!("загрузка {}%", t.cpu_load.round()),
-            Some(&t.cpu_hist),
-            None,
-        ),
-        (
-            "Видеокарта",
-            gpu.map(|g| format!("{}°", g.temp)).unwrap_or("—".into()),
-            gpu.map(|g| temp_color(g.temp as f32)).unwrap_or(rgb(WHITE, 1.0)),
-            gpu.map(|g| format!("{}% · {} Вт", g.util, g.power_w.round())).unwrap_or("нет данных NVIDIA".into()),
-            gpu.map(|_| &t.gpu_hist),
-            None,
-        ),
-        (
-            "Память",
-            format!("{} ГБ", dec1(t.ram_used as f64 / gb)),
-            rgb(WHITE, 1.0),
-            format!("из {} ГБ", dec1(t.ram_total as f64 / gb)),
-            None,
-            Some(t.ram_used as f32 / t.ram_total.max(1) as f32),
-        ),
-        (
-            "Видеопамять",
-            gpu.map(|g| format!("{} ГБ", dec1(g.mem_used as f64 / gb))).unwrap_or("—".into()),
-            rgb(WHITE, 1.0),
-            gpu.map(|g| format!("из {} ГБ", dec1(g.mem_total as f64 / gb))).unwrap_or_default(),
-            None,
-            gpu.map(|g| g.mem_used as f32 / g.mem_total.max(1) as f32),
-        ),
-        (
-            "Сеть",
-            v.ex.net.map(|(d, _)| rate(d)).unwrap_or("—".into()),
-            rgb(WHITE, 1.0),
-            v.ex.net.map(|(_, u)| format!("↑ {}", rate(u))).unwrap_or("считаю…".into()),
-            (net_hist.len() > 1).then_some(&net_hist),
-            None,
-        ),
-        (
-            "Батарея",
-            v.ex.battery.map(|(p, _)| format!("{p}%")).unwrap_or("—".into()),
-            match v.ex.battery {
-                Some((_, true)) => rgb(0x56d364, 1.0),
-                Some((p, false)) if p <= 20 => rgb(0xff7b72, 1.0),
-                _ => rgb(WHITE, 1.0),
-            },
-            match v.ex.battery {
-                Some((_, true)) => "заряжается".into(),
-                Some(_) => "от батареи".into(),
-                None => "от сети".into(),
-            },
-            None,
-            v.ex.battery.map(|(p, _)| p as f32 / 100.0),
-        ),
-    ];
-    for (i, (label, value, vcol, sub, hist, frac)) in tiles.into_iter().enumerate() {
-        let x = gx + (i % 2) as f32 * (tw + 10.0);
-        let y = 46.0 + (i / 2) as f32 * (th + 7.0);
-        g.rrect(Rect::new(x, y, tw, th), 12.0, rgb(0xffffff, 0.05));
-        // Подпись слева, пояснение справа, крупное значение ниже; справа — график или полоса.
-        g.text(label, Font::Small, Rect::new(x + 12.0, y + 5.0, tw * 0.5, 15.0), rgb(GRAY, 1.0));
-        g.text(&sub, Font::SmallR, Rect::new(x + tw * 0.35, y + 5.0, tw * 0.65 - 12.0, 15.0), rgb(DIM, 1.0));
-        g.text(&value, Font::Big, Rect::new(x + 12.0, y + 20.0, tw * 0.55, 28.0), vcol);
-        if let Some(hist) = hist.filter(|h| h.len() > 1) {
-            // График — справа от значения, не наезжая на него.
-            let sx = (x + tw * 0.55).max(x + 12.0 + g.measure(&value, Font::Big) + 10.0);
-            let (sy, sw, sh) = (y + 25.0, (x + tw - 12.0 - sx).max(20.0), 18.0);
-            let n = hist.len();
-            let pts: Vec<(f32, f32)> = hist.iter().enumerate().map(|(k, v)| (sx + sw * k as f32 / (n - 1) as f32, sy + sh - sh * (v / 100.0).clamp(0.0, 1.0))).collect();
-            g.polyline(&pts, rgb(0x58a6ff, 0.9), 1.4);
+    // По краям — перемешивание и повтор (если плеер умеет; повтор трека чёлка умеет и сама).
+    let rep = match (m.repeat, m.own_repeat, m.can_seek) {
+        (Some(1), _, _) => Some(("\u{E8ED}", true, "повтор трека · щелчок — выключить")),
+        (Some(2), _, _) => Some(("\u{E8EE}", true, "повтор списка · щелчок — повтор трека")),
+        (Some(_), _, _) => Some(("\u{E8EE}", false, "повтор выключен · щелчок — повторять список")),
+        (None, true, _) => Some(("\u{E8ED}", true, "повтор трека: в конце чёлка вернёт в начало")),
+        (None, false, true) => Some(("\u{E8EE}", false, "повтор трека — плеер не умеет, чёлка вернёт в начало сама")),
+        _ => None,
+    };
+    let shuf = m.shuffle.map(|on| ("\u{E8B1}", on, if on { "перемешивание включено" } else { "перемешивание выключено" }));
+    for (bx, item, act) in [(mid - 122.0, shuf, Act::Shuffle), (mid + 122.0, rep, Act::Repeat)] {
+        let Some((glyph, on, tip)) = item else { continue };
+        let rect = Rect::new(bx - 15.0, cy - 15.0, 30.0, 30.0);
+        let hov = rect.contains(v.mouse);
+        if on {
+            g.circle(bx, cy, 15.0, accent.a(if hov { 0.45 } else { 0.3 }));
+        } else if hov {
+            g.circle(bx, cy, 15.0, rgb(0xffffff, 0.12));
         }
-        if let Some(f) = frac {
-            let r = Rect::new(x + tw * 0.55, y + 33.0, tw * 0.45 - 12.0, 5.0);
-            g.rrect(r, 2.0, rgb(0xffffff, 0.12));
-            g.rrect(Rect::new(r.x, r.y, (r.w * f.clamp(0.0, 1.0)).max(4.0), r.h), 2.0, level_color(f * 100.0));
+        g.text(glyph, Font::Icon, rect, rgb(WHITE, if on || hov { 1.0 } else { 0.55 }));
+        if hov {
+            info = Some(tip.to_string());
         }
+        hits.push(Hit { r: rect, act });
     }
 
-    let _ = h;
-    match (c, &t.claude_note) {
-        (None, Some(n)) => Some(n.clone()),
-        (None, None) => Some("лимиты появятся после первого ответа в Claude Code".into()),
-        (Some(c), Some(n)) => Some(format!("лимиты на {} · {n}", clock(c.captured_at, v.now, v.tz))),
-        (Some(c), None) if v.now - c.captured_at > 300 => Some(format!("лимиты на {}", clock(c.captured_at, v.now, v.tz))),
-        (Some(_), None) => Some("лимиты Claude Code · обновлено только что".into()),
+    // Громкость самой программы (не всей Windows) — полоса под кнопками.
+    if let Some(vol) = v.ex.vol_drag.or(m.vol) {
+        let vy = 196.0;
+        let icon = if vol <= 0.001 { "\u{E74F}" } else if vol < 0.34 { "\u{E993}" } else if vol < 0.67 { "\u{E994}" } else { "\u{E995}" };
+        g.text(icon, Font::Icon, Rect::new(tx, vy - 10.0, 20.0, 20.0), rgb(WHITE, 0.75));
+        let bar = Rect::new(tx + 30.0, vy - 2.0, tw - 30.0 - 52.0, 4.0);
+        let zone = Rect::new(bar.x - 6.0, vy - 11.0, bar.w + 12.0, 22.0);
+        let hov = zone.contains(v.mouse) || v.ex.vol_drag.is_some();
+        let bh = if hov { 6.0 } else { 4.0 };
+        let b = Rect::new(bar.x, vy - bh / 2.0, bar.w, bh);
+        g.rrect(b, bh / 2.0, rgb(0xffffff, 0.16));
+        g.rrect(Rect::new(b.x, b.y, (b.w * vol.clamp(0.0, 1.0)).max(bh), bh), bh / 2.0, rgb(WHITE, 0.9));
+        if hov {
+            g.circle(b.x + b.w * vol.clamp(0.0, 1.0), vy, 7.0, rgb(WHITE, 1.0));
+            info = Some(format!("громкость {} — только этой программы; колесо мыши тоже меняет", m.app));
+        }
+        g.text(&format!("{}%", (vol * 100.0).round()), Font::SmallR, Rect::new(tx + tw - 46.0, vy - 9.0, 46.0, 18.0), rgb(WHITE, 0.7));
+        hits.push(Hit { r: zone, act: Act::Vol(bar) });
     }
+    info
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1881,7 +1867,7 @@ fn footer(g: &Gfx, v: &View, s: &Snapshot, ox: f32, w: f32, h: f32, info: Option
 
     if v.settings || v.mode != Mode::Ci {
         let mut text_w = w - 2.0 * P - 40.0;
-        if v.mode == Mode::Sys && !v.settings {
+        if v.mode == Mode::Sys && !v.settings && v.ex.ask_on {
             let label = "Спросить Claude";
             let bw = g.measure(label, Font::Small) + 22.0;
             let r = Rect::new(right - 22.0 - 10.0 - bw, fy - 11.0, bw, 22.0);
@@ -1933,8 +1919,10 @@ fn rail(g: &Gfx, v: &View, c: &Config, ox: f32, h: f32, hits: &mut Vec<Hit>) {
     let mut y = 12.0;
     let tabs: Vec<_> = TABS.iter().filter(|t| c.tab_on(t.1)).collect();
     let step = ((h - 24.0) / tabs.len().max(1) as f32).min(32.0);
+    // Подложка не выше шага — соседние значки не налезают друг на друга.
+    let bh = (step - 3.0).min(28.0);
     for &&(mode, _, glyph, _) in &tabs {
-        let r = Rect::new(x, y, 30.0, 28.0);
+        let r = Rect::new(x, y + (28.0 - bh) / 2.0, 30.0, bh);
         let on = v.mode == mode && !v.settings;
         let hov = r.contains(v.mouse);
         if on || hov {

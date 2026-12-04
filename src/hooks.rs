@@ -637,8 +637,9 @@ pub fn perm_cli() {
     if own_cwd(cwd) {
         return;
     }
-    let wait = crate::conf::load().0.perm_wait;
-    if wait == 0 {
+    let cfg = crate::conf::load().0;
+    let wait = cfg.perm_wait;
+    if wait == 0 || !cfg.claude {
         return;
     }
     let tool = v["tool_name"].as_str().unwrap_or("").to_string();

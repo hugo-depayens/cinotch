@@ -56,7 +56,7 @@ With GitHub off, the collapsed notch is calm: the clock and date, or what's play
 
 ### Hover: a panel with tabs
 
-Tabs run down the left: CI/CD, Claude Code sessions, Ask Claude, Pulse, Pocket, System, Music, Tools. Only the tabs you enabled are shown. CI pages scroll with the wheel, a touchpad swipe (one gesture, one page) or the dots at the bottom. Click a row to open that run or commit on GitHub.
+Tabs run down the left: CI/CD, Claude Code sessions, Ask Claude, Pulse, Pocket, System, Music, Tools, Terminal. Only the tabs you enabled are shown; with GitHub off, hovering opens the first tab you do use, never an empty CI page. CI pages scroll with the wheel, a touchpad swipe (one gesture, one page) or the dots at the bottom. Click a row to open that run or commit on GitHub.
 
 | CI/CD | Build |
 |:--:|:--:|
@@ -82,9 +82,19 @@ When a new commit lands or a run starts or finishes, the notch expands by itself
 | Left: now playing | Right: system and Claude |
 |:--:|:--:|
 | <img src="docs/img/media.png" width="420"> | <img src="docs/img/system.png" width="420"> |
-| Spotify, YouTube in a browser, any Windows player: blurred cover art across the panel, play/pause, previous/next, seeking with the mouse. | The Claude Code limit ring. Click it for CPU and GPU temperature and load, memory, and the 5-hour and weekly limits. |
+| Spotify, YouTube in a browser, any Windows player: blurred cover art across the panel, play/pause, previous/next, seeking with the mouse, **repeat** (off / all / one) and **shuffle**, and a **volume slider for the player itself** (drag it or use the mouse wheel; other apps keep their volume). | The Claude Code limit ring. Click it for the System tab. |
 
 The right ear can show CPU temperature, CPU load, the clock, or nothing. The GPU is only polled while that panel is open, so a sleeping discrete GPU stays asleep.
+
+### System: pick your own tiles
+
+| Overview | Choose tiles |
+|:--:|:--:|
+| <img src="docs/img/system-all.png" width="420"> | <img src="docs/img/system-tiles.png" width="420"> |
+| CPU and GPU temperature and load, memory, VRAM, network speed, battery, free space on each disk, a bar per CPU core. Scroll for more. | Click **Tiles** and turn on what you need: Claude limits, CPU, GPU, RAM, VRAM, network, battery, disks, cores, top processes, VPN, antivirus, uptime. Detailed data is only gathered while the tab is open. |
+
+- **VPN**: shows whether a VPN or a proxy is on, and which (WireGuard, OpenVPN, Tailscale, Cloudflare WARP, Amnezia…). An island pops up when it connects or drops; turn that off in the Tiles setup.
+- **Antivirus**: what Microsoft Defender found in the last week and whether it was neutralized or needs a decision; a new detection pops up an island with a button that opens Windows Security. Works without admin rights; names of threats are shown only in the panel.
 
 ### Docked to a screen edge
 
@@ -139,7 +149,17 @@ If the address returns a status-page JSON, the row shows a dot per service and t
 | Apps | Clipboard |
 |:--:|:--:|
 | <img src="docs/img/apps.png" width="420"> | <img src="docs/img/clips.png" width="420"> |
-| What was open last time. After a reboot, "Open selected" reopens it in one click; anything you untick isn't offered again. | The last 20 texts you copied. Click to copy again. Kept in memory only; passwords from password managers are skipped. |
+| What was open last time. After a reboot, "Open selected" reopens it in one click; anything you untick isn't offered again. | Text, images and files you copied, wherever you copied them. Click a row to put it back on the clipboard. |
+
+#### Clipboard: everything, from everywhere
+
+<img src="docs/img/clip-pick.png" alt="Clipboard picker" width="560">
+
+- **Works with RDP and virtual machines.** Copy something inside a Remote Desktop session, Hyper-V, VirtualBox, VMware or Parallels and it lands in the history with a source tag. Those apps hand over data late, so CiNotch retries for a couple of seconds and also double-checks the clipboard once a second in case Windows didn't announce the change.
+- **Text, images and files.** Screenshots get a thumbnail (the last five images are kept), copied files are kept as a file list and paste back as files.
+- **`Ctrl+B`** opens the history right where you are: ↑/↓ to pick, **Enter** or **1–9** pastes into the window you were working in, Delete removes a row, Esc closes. A global `Ctrl+B` takes the shortcut from other apps (bold in editors, bookmarks in browsers); change it or turn it off in Settings → Keys. Pasting into apps running as administrator may not work, since Windows blocks input from regular apps there.
+- **Shared clipboard between your own PCs** (off by default). Turn it on, set the same code on every computer and list the others by name or IP. Text you copy on one appears on the others. It works only inside your local network, goes straight from PC to PC on port 47821 (Windows asks once to allow it), and is encrypted with AES-GCM using a key derived from your code. Copies older than two minutes are rejected.
+- Kept in memory only; passwords from password managers are skipped.
 
 Everything is stored locally in `%APPDATA%\CiNotch\`. The clipboard history can be turned off in Settings → App.
 
@@ -148,7 +168,14 @@ Everything is stored locally in `%APPDATA%\CiNotch\`. The clipboard history can 
 | Ports | Eyedropper |
 |:--:|:--:|
 | <img src="docs/img/dev.png" width="420"> | <img src="docs/img/colors.png" width="420"> |
-| What's listening on localhost: port, process, whether it's visible on the network. **Open** launches it in the browser, **Stop** quits the process (with a confirmation). Windows services are hidden. | Point at anything on screen and press **`Ctrl+Alt+P`**: the color's hex is copied and kept here. Click a swatch to copy it again. |
+| What's listening on localhost: port, process, whether it's visible on the network. **Open** launches it in the browser, **Stop** quits the process (with a confirmation). The list scrolls. | Point at anything on screen and press **`Ctrl+Alt+P`**: the color's hex is copied and kept here. Click a swatch to copy it again. |
+
+| Connections | Network |
+|:--:|:--:|
+| <img src="docs/img/conns.png" width="420"> | <img src="docs/img/net.png" width="420"> |
+| A bit of Wireshark without the noise: which program talks to which address, grouped, with the protocol and whether it's the internet or your local network. Filter by name, port or address (`node`, `3000`, `!chrome` to exclude). Routine system traffic is hidden until you click **Routine hidden**. | Your local IP address, every adapter with its gateway and DNS, link speed, VPN status. **Get public IP** asks a public service only when you click it. Click any address to copy it. |
+
+Each section (Ports, Connections, Network, Eyedropper, Tiles) can be turned off in Settings → Tabs.
 
 Also here:
 
@@ -162,6 +189,12 @@ Also here:
   { "name": "Branch", "cmd": "git -C C:/code/app branch --show-current", "every": 60 }
 ]
 ```
+
+### Terminal: `Ctrl+Alt+T`
+
+<img src="docs/img/term.png" alt="Terminal" width="560">
+
+A small PowerShell right in the notch. Type a command, press Enter; output streams in. The current folder is kept between commands. As you type, it suggests: a gray completion (Tab accepts it) from your history, folders and files, and installed programs, plus chips with common next commands (`git status` after `git pull`, and so on). ↑/↓ walk through past commands, PgUp/PgDn scroll the output, Ctrl+C stops a running command, Ctrl+L clears. Uses PowerShell 7 if it's installed, otherwise Windows PowerShell.
 
 ### Ask Claude: `Ctrl+Shift+C`
 
@@ -207,9 +240,9 @@ Click the gear in the panel. Settings are split into sections:
 | Section | What's there |
 |---|---|
 | **Look** | Position, screen, left and right ears, language, color glow, live island, camera and mic dots, hide in full screen, expand on events, app notifications |
-| **Tabs** | Turn each of the eight tabs on or off. A disabled tab does nothing at all: without CI/CD the notch never contacts GitHub |
+| **Tabs** | Turn each of the nine tabs on or off, and the sections inside Tools. A disabled tab does nothing at all: without CI/CD the notch never contacts GitHub |
 | **GitHub** | On/off, organization or your account, repositories, how often to poll |
-| **Claude** | Session hooks, allow from the notch, how long to wait for an answer, chat model |
+| **Claude** | One switch for everything Claude (for people who use ChatGPT, Antigravity or another tool): with it off, the sessions and Ask tabs, the limits ring and the Claude tile disappear. Below it: session hooks, allow from the notch, how long to wait, chat model |
 | **Keys** | Click a row and press a new shortcut; Esc cancels, Backspace turns the shortcut off |
 | **App** | Start with Windows, check for updates, clipboard history, keep awake, calendars, run setup again, open the config file, quit |
 
@@ -222,7 +255,12 @@ Everything is stored in `%APPDATA%\CiNotch\config.json`:
 | Key | What it is | Default |
 |---|---|---|
 | `lang` | interface language: `en` or `ru` | your Windows language |
-| `tabs` | enabled tabs: `ci`, `claude`, `ask`, `pulse`, `pocket`, `sys`, `media`, `dev` | all |
+| `tabs` | enabled tabs: `ci`, `claude`, `ask`, `pulse`, `pocket`, `sys`, `media`, `dev`, `term` | all |
+| `claude` | everything Claude-related on or off | `true` |
+| `tools` | sections of Tools: `ports`, `conns`, `net`, `picker`, `tiles` | all |
+| `show_routine` | show routine system connections | `false` |
+| `sys_tiles` | System tiles in order: `claude`, `cpu`, `gpu`, `ram`, `vram`, `net`, `battery`, `disk`, `cores`, `procs`, `vpn`, `av`, `uptime` | first seven |
+| `av_alerts` / `vpn_alerts` | islands for antivirus detections / VPN on and off | `true` / `true` |
 | `anchor` | where the notch sits: `left`, `center`, `right`, `edge-left`, `edge-right` | `center` |
 | `edge_y` | height on a screen edge, 0..1 | `0.4` |
 | `org` | GitHub organization or user | — |
@@ -235,11 +273,15 @@ Everything is stored in `%APPDATA%\CiNotch\config.json`:
 | `todo_hotkey` | Tasks | `ctrl+shift+t` |
 | `mic_hotkey` | mute the microphone | `ctrl+alt+m` |
 | `picker_hotkey` | eyedropper | `ctrl+alt+p` |
+| `term_hotkey` | Terminal | `ctrl+alt+t` |
+| `clip_hotkey` | clipboard picker | `ctrl+b` |
 | `perm_wait` | seconds to wait for Allow/Deny before the terminal asks | `30` |
 | `health` | Pulse addresses: `[{"name": "", "url": "https://…"}]`, up to five | `[]` |
 | `calendars` | ICS links, up to five | `[]` |
 | `widgets` | custom tiles: `[{"name", "cmd", "every"}]` | `[]` |
 | `clipboard` | clipboard history | `true` |
+| `clip_sync` | shared clipboard between your PCs | `false` |
+| `clip_code` / `clip_peers` | the shared code (6+ characters) and the other PCs' names or IPs | — |
 | `keep_awake` | keep the PC awake | `false` |
 | `notes` | show other apps' notifications on the island | `false` |
 | `updates` | check GitHub Releases for new versions | `true` |
