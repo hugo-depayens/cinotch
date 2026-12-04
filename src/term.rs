@@ -561,6 +561,8 @@ mod tests {
         }
         let s = t.st.lock().unwrap();
         assert!(s.lines.iter().any(|(l, k)| l == "привет" && *k == Kind::Out), "{:?}", s.lines);
-        assert_eq!(s.cwd, dir.parent().unwrap());
+        // Временная папка бывает задана коротким именем (RUNNER~1) — сравниваем полные пути.
+        let full = |p: &std::path::Path| std::fs::canonicalize(p).unwrap();
+        assert_eq!(full(&s.cwd), full(dir.parent().unwrap()));
     }
 }
